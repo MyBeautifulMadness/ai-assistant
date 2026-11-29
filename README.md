@@ -1,1 +1,1 @@
-# AI Assistant
+# AI Assistant <<бурмалда эдишн>>
