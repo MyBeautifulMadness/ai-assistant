@@ -1,0 +1,42 @@
+package com.aiassistant.contracts.llm;
+
+import com.fasterxml.jackson.annotation.JsonCreator;
+import com.fasterxml.jackson.annotation.JsonProperty;
+import java.util.List;
+import java.util.Objects;
+import com.aiassistant.contracts.tool.ToolDefinition;
+
+public final class ChatRequest {
+    private final String model;
+    private final List<Message> messages;
+    private final List<ToolDefinition> tools;
+    private final int maxOutputTokens;
+
+    @JsonCreator
+    public ChatRequest(@JsonProperty("model") String model,
+            @JsonProperty("messages") List<Message> messages,
+            @JsonProperty("tools") List<ToolDefinition> tools,
+            @JsonProperty("maxOutputTokens") int maxOutputTokens) {
+        this.model = Objects.requireNonNull(model, "model");
+        this.messages = List.copyOf(Objects.requireNonNull(messages, "messages"));
+        this.tools = List.copyOf(Objects.requireNonNull(tools, "tools"));
+        this.maxOutputTokens = maxOutputTokens;
+        if (maxOutputTokens < 1) throw new IllegalArgumentException("Invalid output limit");
+    }
+
+    public String getModel() {
+        return model;
+    }
+
+    public List<Message> getMessages() {
+        return messages;
+    }
+
+    public List<ToolDefinition> getTools() {
+        return tools;
+    }
+
+    public int getMaxOutputTokens() {
+        return maxOutputTokens;
+    }
+}

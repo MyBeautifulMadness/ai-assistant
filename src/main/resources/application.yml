@@ -1,0 +1,42 @@
+spring:
+  application:
+    name: ai-assistant
+  datasource:
+    url: ${DB_URL:jdbc:postgresql://localhost:5432/assistant}
+    username: ${DB_USER:assistant}
+    password: ${DB_PASSWORD}
+  jpa:
+    open-in-view: false
+    hibernate:
+      ddl-auto: none
+  flyway:
+    enabled: true
+  jackson:
+    serialization:
+      write-dates-as-timestamps: false
+server:
+  address: ${SERVER_ADDRESS:127.0.0.1}
+  port: ${SERVER_PORT:8080}
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health
+  endpoint:
+    health:
+      show-details: never
+assistant:
+  llm:
+    base-url: ${LLM_BASE_URL:http://127.0.0.1:4000}
+    api-key: ${LITELLM_MASTER_KEY:}
+    chat-model: ${CHAT_MODEL:assistant-chat}
+    embedding-model: ${EMBEDDING_MODEL:assistant-embedding}
+    embedding-dimensions: ${EMBEDDING_DIMENSIONS:1536}
+    window-tokens: ${CONTEXT_WINDOW_TOKENS:8192}
+    reserved-output-tokens: 1024
+    max-iterations: 20
+  task:
+    deadline: 5m
+  sandbox:
+    enabled: false
+    workspace-root: ${WORKSPACE_ROOT:./workspace}
