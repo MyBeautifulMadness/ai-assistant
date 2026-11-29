@@ -1,0 +1,161 @@
+package com.aiassistant.gateway;
+
+import com.aiassistant.contracts.common.ContractException;
+import com.aiassistant.contracts.common.ErrorCode;
+import com.aiassistant.contracts.common.ExecutionContext;
+import com.aiassistant.contracts.llm.ChatRequest;
+import com.aiassistant.contracts.llm.EmbeddingRequest;
+import com.aiassistant.contracts.llm.FinishReason;
+import com.aiassistant.contracts.llm.Message;
+import com.aiassistant.contracts.llm.Role;
+import com.aiassistant.contracts.llm.ToolCall;
+import com.aiassistant.contracts.tool.ToolDefinition;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.sun.net.httpserver.HttpServer;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+
+import java.io.IOException;
+import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
+import java.time.Instant;
+import java.util.List;
+import java.util.UUID;
+import java.util.concurrent.atomic.AtomicReference;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+
+class LiteLlmClientTest {
+    private final ObjectMapper json = new ObjectMapper();
+    private final AtomicReference<JsonNode> requestBody = new AtomicReference<>();
+    private final AtomicReference<String> authorization = new AtomicReference<>();
+    private HttpServer server;
+    private LiteLlmClient client;
+
+    @BeforeEach
+    void startServer() throws IOException {
+        server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        client = new LiteLlmClient(json, "http://127.0.0.1:" + server.getAddress().getPort() + "/", "test-key", 2);
+    }
+
+    @AfterEach
+    void stopServer() {
+        if (server != null) {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void readsTextAndUsageWithoutSendingToolDefinitions() {
+        reply("/v1/chat/completions", 200, """
+                {"model":"provider-model","choices":[{"finish_reason":"stop",
+                  "message":{"role":"assistant","content":"Hello"}}],
+                 "usage":{"prompt_tokens":8,"completion_tokens":2}}
+                """);
+        var response = client.chat(textRequest(), context(Instant.now().plusSeconds(5)));
+
+        assertEquals("Hello", response.getMessage().getContent());
+        assertEquals(FinishReason.STOP, response.getFinishReason());
+        assertEquals(8, response.getUsage().getInputTokens());
+        assertEquals(2, response.getUsage().getOutputTokens());
+        assertEquals("Bearer test-key", authorization.get());
+        assertEquals("assistant-chat", requestBody.get().path("model").asText());
+        assertEquals(64, requestBody.get().path("max_completion_tokens").asInt());
+        assertFalse(requestBody.get().has("tools"));
+    }
+
+    @Test
+    void mapsToolSchemaAndKeepsOriginalIdsAndArgumentStrings() {
+        reply("/v1/chat/completions", 200, """
+                {"model":"provider-model","choices":[{"finish_reason":"tool_calls",
+                  "message":{"role":"assistant","content":null,"tool_calls":[
+                    {"id":"next-id","type":"function","function":{"name":"lookup","arguments":"{broken"}}
+                  ]}}]}
+                """);
+        ToolDefinition tool = new ToolDefinition("lookup", "Look up a value",
+                json.createObjectNode().put("type", "object"));
+        ChatRequest request = new ChatRequest("assistant-chat", List.of(
+                new Message(Role.USER, "Look it up", List.of(), null),
+                new Message(Role.ASSISTANT, null, List.of(new ToolCall("original-id", "lookup", "{}")), null),
+                new Message(Role.TOOL, "{}", List.of(), "original-id")), List.of(tool), 64);
+
+        var response = client.chat(request, context(Instant.now().plusSeconds(5)));
+
+        assertEquals(FinishReason.TOOL_CALLS, response.getFinishReason());
+        assertEquals("next-id", response.getMessage().getToolCalls().getFirst().getId());
+        assertEquals("{broken", response.getMessage().getToolCalls().getFirst().getArguments());
+        assertNull(response.getUsage());
+        assertEquals("original-id", requestBody.get().at("/messages/1/tool_calls/0/id").asText());
+        assertEquals("original-id", requestBody.get().at("/messages/2/tool_call_id").asText());
+        assertEquals("object", requestBody.get().at("/tools/0/function/parameters/type").asText());
+    }
+
+    @Test
+    void returnsEmbeddingsInInputOrder() {
+        reply("/v1/embeddings", 200, """
+                {"model":"embedding-model","data":[{"index":1,"embedding":[3,4]},
+                  {"index":0,"embedding":[1,2]}],"usage":{"prompt_tokens":5,"total_tokens":5}}
+                """);
+        var response = client.embed(new EmbeddingRequest("assistant-embedding", List.of("first", "second")),
+                context(Instant.now().plusSeconds(5)));
+
+        assertEquals(List.of(List.of(1.0, 2.0), List.of(3.0, 4.0)), response.getVectors());
+        assertEquals("first", requestBody.get().at("/input/0").asText());
+        assertEquals(0, response.getUsage().getOutputTokens());
+    }
+
+    @Test
+    void rejectsMalformedSuccessfulResponse() {
+        reply("/v1/chat/completions", 200, "{");
+
+        var error = assertThrows(ContractException.class,
+                () -> client.chat(textRequest(), context(Instant.now().plusSeconds(5))));
+        assertEquals(ErrorCode.LLM_PROTOCOL_ERROR, error.getError().getCode());
+    }
+
+    @Test
+    void mapsRateLimitWithoutLeakingResponseBody() {
+        reply("/v1/chat/completions", 429, "sensitive upstream detail");
+
+        var error = assertThrows(ContractException.class,
+                () -> client.chat(textRequest(), context(Instant.now().plusSeconds(5))));
+        assertEquals(ErrorCode.RATE_LIMITED, error.getError().getCode());
+        assertFalse(error.getMessage().contains("sensitive upstream detail"));
+    }
+
+    @Test
+    void refusesToSendAfterDeadline() {
+        var error = assertThrows(ContractException.class,
+                () -> client.chat(textRequest(), context(Instant.EPOCH)));
+        assertEquals(ErrorCode.DEADLINE_EXCEEDED, error.getError().getCode());
+    }
+
+    private void reply(String path, int status, String body) {
+        server.createContext(path, exchange -> {
+            try (exchange) {
+                authorization.set(exchange.getRequestHeaders().getFirst("Authorization"));
+                requestBody.set(json.readTree(exchange.getRequestBody()));
+                byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
+                exchange.getResponseHeaders().set("Content-Type", "application/json");
+                exchange.sendResponseHeaders(status, bytes.length);
+                exchange.getResponseBody().write(bytes);
+            }
+        });
+        server.start();
+    }
+
+    private static ChatRequest textRequest() {
+        return new ChatRequest("assistant-chat",
+                List.of(new Message(Role.USER, "Hello", List.of(), null)), List.of(), 64);
+    }
+
+    private static ExecutionContext context(Instant deadline) {
+        return new ExecutionContext(UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID(),
+                "1234567890abcdef1234567890abcdef", UUID.randomUUID(), ".", deadline);
+    }
+}

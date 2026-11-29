@@ -1,0 +1,275 @@
+package com.aiassistant.gateway;
+
+import com.aiassistant.contracts.common.ContractException;
+import com.aiassistant.contracts.common.ErrorCode;
+import com.aiassistant.contracts.common.ErrorInfo;
+import com.aiassistant.contracts.common.ExecutionContext;
+import com.aiassistant.contracts.llm.ChatRequest;
+import com.aiassistant.contracts.llm.ChatResponse;
+import com.aiassistant.contracts.llm.EmbeddingRequest;
+import com.aiassistant.contracts.llm.EmbeddingResponse;
+import com.aiassistant.contracts.llm.FinishReason;
+import com.aiassistant.contracts.llm.LlmClient;
+import com.aiassistant.contracts.llm.Message;
+import com.aiassistant.contracts.llm.Role;
+import com.aiassistant.contracts.llm.TokenUsage;
+import com.aiassistant.contracts.llm.ToolCall;
+import com.aiassistant.contracts.tool.ToolDefinition;
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.DeserializationFeature;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.stereotype.Component;
+
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+import java.util.Locale;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+
+@Component
+public class LiteLlmClient implements LlmClient {
+    private final HttpClient http = HttpClient.newBuilder()
+            .connectTimeout(Duration.ofSeconds(10)).build();
+    private final ObjectMapper json;
+    private final String baseUrl;
+    private final String apiKey;
+    private final int dimensions;
+
+    public LiteLlmClient(ObjectMapper json, @Value("${assistant.llm.base-url}") String baseUrl,
+            @Value("${assistant.llm.api-key}") String apiKey,
+            @Value("${assistant.llm.embedding-dimensions}") int dimensions) {
+        this.json = json;
+        this.baseUrl = baseUrl.replaceFirst("/+$", "");
+        this.apiKey = apiKey;
+        this.dimensions = dimensions;
+        URI uri = URI.create(this.baseUrl);
+        if (uri.getHost() == null || uri.getUserInfo() != null || uri.getQuery() != null
+                || uri.getFragment() != null
+                || !List.of("http", "https").contains(uri.getScheme())) {
+            throw new IllegalArgumentException("Invalid LiteLLM base URL");
+        }
+        if (dimensions < 1) {
+            throw new IllegalArgumentException("Invalid embedding dimensions");
+        }
+    }
+
+    @Override
+    public ChatResponse chat(ChatRequest request, ExecutionContext context) {
+        ObjectNode body = json.createObjectNode().put("model", request.getModel())
+                .put("max_completion_tokens", request.getMaxOutputTokens()).put("stream", false).put("n", 1);
+        var messages = body.putArray("messages");
+        request.getMessages().forEach(message -> messages.add(encode(message)));
+        if (!request.getTools().isEmpty()) {
+            var tools = body.putArray("tools");
+            for (ToolDefinition tool : request.getTools()) {
+                tools.addObject().put("type", "function").putObject("function")
+                        .put("name", tool.getName()).put("description", tool.getDescription())
+                        .set("parameters", tool.getParameters());
+            }
+        }
+        JsonNode response = post("/v1/chat/completions", body, context);
+        JsonNode choices = response.path("choices");
+        if (!choices.isArray() || choices.size() != 1) {
+            throw protocolError();
+        }
+        JsonNode choice = choices.get(0);
+        JsonNode message = choice.path("message");
+        if (!"assistant".equals(requiredText(message, "role"))) {
+            throw protocolError();
+        }
+        FinishReason finish = switch (requiredText(choice, "finish_reason")) {
+            case "stop" -> FinishReason.STOP;
+            case "tool_calls" -> FinishReason.TOOL_CALLS;
+            case "length" -> FinishReason.LENGTH;
+            case "content_filter" -> FinishReason.CONTENT_FILTER;
+            default -> FinishReason.OTHER;
+        };
+        List<ToolCall> calls = decodeCalls(message.path("tool_calls"));
+        if ((finish == FinishReason.TOOL_CALLS) != !calls.isEmpty()
+                || (!calls.isEmpty() && request.getTools().isEmpty())) {
+            throw protocolError();
+        }
+        JsonNode content = message.path("content");
+        if (!content.isTextual() && !content.isNull() && !content.isMissingNode()) {
+            throw protocolError();
+        }
+        try {
+            Message decoded = new Message(Role.ASSISTANT, content.textValue(), calls, null);
+            return new ChatResponse(decoded, finish, usage(response, true), requiredText(response, "model"));
+        } catch (IllegalArgumentException ignored) {
+            throw protocolError();
+        }
+    }
+
+    private ObjectNode encode(Message message) {
+        ObjectNode node = json.createObjectNode()
+                .put("role", message.getRole().name().toLowerCase(Locale.ROOT))
+                .put("content", message.getContent());
+        if (message.getToolCallId() != null) {
+            node.put("tool_call_id", message.getToolCallId());
+        }
+        if (!message.getToolCalls().isEmpty()) {
+            var calls = node.putArray("tool_calls");
+            for (ToolCall call : message.getToolCalls()) {
+                calls.addObject().put("id", call.getId()).put("type", "function").putObject("function")
+                        .put("name", call.getName()).put("arguments", call.getArguments());
+            }
+        }
+        return node;
+    }
+
+    private List<ToolCall> decodeCalls(JsonNode raw) {
+        if (raw.isNull() || raw.isMissingNode()) {
+            return List.of();
+        }
+        if (!raw.isArray()) {
+            throw protocolError();
+        }
+        List<ToolCall> calls = new ArrayList<>();
+        for (JsonNode call : raw) {
+            JsonNode function = call.path("function");
+            JsonNode arguments = function.path("arguments");
+            if (!"function".equals(requiredText(call, "type")) || !arguments.isTextual()) {
+                throw protocolError();
+            }
+            calls.add(new ToolCall(requiredText(call, "id"), requiredText(function, "name"), arguments.textValue()));
+        }
+        return calls;
+    }
+
+    @Override
+    public EmbeddingResponse embed(EmbeddingRequest request, ExecutionContext context) {
+        if (request.getInputs().isEmpty()) {
+            throw failure(ErrorCode.INVALID_ARGUMENT, "Embedding input list is empty", false);
+        }
+        ObjectNode body = json.createObjectNode().put("model", request.getModel()).put("encoding_format", "float");
+        var inputs = body.putArray("input");
+        request.getInputs().forEach(inputs::add);
+        JsonNode response = post("/v1/embeddings", body, context);
+        JsonNode data = response.path("data");
+        if (!data.isArray() || data.size() != request.getInputs().size()) {
+            throw protocolError();
+        }
+        List<List<Double>> vectors = new ArrayList<>(Collections.nCopies(data.size(), null));
+        for (JsonNode item : data) {
+            JsonNode index = item.path("index");
+            JsonNode embedding = item.path("embedding");
+            if (!index.isIntegralNumber() || !index.canConvertToInt()
+                    || index.intValue() < 0 || index.intValue() >= vectors.size()
+                    || vectors.get(index.intValue()) != null || !embedding.isArray()
+                    || embedding.size() != dimensions) {
+                throw protocolError();
+            }
+            List<Double> vector = new ArrayList<>(dimensions);
+            for (JsonNode value : embedding) {
+                if (!value.isNumber() || !Double.isFinite(value.doubleValue())) {
+                    throw protocolError();
+                }
+                vector.add(value.doubleValue());
+            }
+            vectors.set(index.intValue(), vector);
+        }
+        return new EmbeddingResponse(requiredText(response, "model"), vectors, usage(response, false));
+    }
+
+    private JsonNode post(String path, ObjectNode body, ExecutionContext context) {
+        Duration remaining = remainingTime(context);
+        HttpRequest.Builder builder = HttpRequest.newBuilder(URI.create(baseUrl + path))
+                .timeout(remaining).header("Content-Type", "application/json")
+                .POST(HttpRequest.BodyPublishers.ofString(body.toString()));
+        if (!apiKey.isBlank()) {
+            builder.header("Authorization", "Bearer " + apiKey);
+        }
+        var pending = http.sendAsync(builder.build(), HttpResponse.BodyHandlers.ofString());
+        HttpResponse<String> response;
+        try {
+            response = pending.get(remainingTime(context).toNanos(), TimeUnit.NANOSECONDS);
+        } catch (TimeoutException ignored) {
+            throw deadlineExceeded();
+        } catch (InterruptedException ignored) {
+            Thread.currentThread().interrupt();
+            throw failure(ErrorCode.INTERRUPTED, "LiteLLM request interrupted", false);
+        } catch (ExecutionException error) {
+            remainingTime(context);
+            throw failure(ErrorCode.LLM_UNAVAILABLE, "LiteLLM request failed", true);
+        } finally {
+            if (!pending.isDone()) {
+                pending.cancel(true);
+            }
+        }
+        remainingTime(context);
+        int status = response.statusCode();
+        if (status == 429) {
+            throw failure(ErrorCode.RATE_LIMITED, "LiteLLM rate limit exceeded", true);
+        }
+        if (status < 200 || status >= 300) {
+            throw failure(ErrorCode.LLM_UNAVAILABLE, "LiteLLM returned HTTP " + status, status >= 500);
+        }
+        try {
+            JsonNode payload = json.reader().with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
+                    .readTree(response.body());
+            if (payload == null || !payload.isObject()) {
+                throw protocolError();
+            }
+            return payload;
+        } catch (JsonProcessingException ignored) {
+            throw protocolError();
+        }
+    }
+
+    private static Duration remainingTime(ExecutionContext context) {
+        Duration remaining = Duration.between(Instant.now(), context.getDeadline());
+        if (remaining.isZero() || remaining.isNegative()) {
+            throw deadlineExceeded();
+        }
+        return remaining;
+    }
+
+    private static TokenUsage usage(JsonNode response, boolean chat) {
+        JsonNode usage = response.path("usage");
+        if (usage.isNull() || usage.isMissingNode()) {
+            return null;
+        }
+        JsonNode output = usage.path("completion_tokens");
+        return new TokenUsage(tokenCount(usage.path("prompt_tokens")),
+                !chat && (output.isMissingNode() || output.isNull()) ? 0 : tokenCount(output));
+    }
+
+    private static long tokenCount(JsonNode value) {
+        if (!value.isIntegralNumber() || !value.canConvertToLong() || value.longValue() < 0) {
+            throw protocolError();
+        }
+        return value.longValue();
+    }
+
+    private static String requiredText(JsonNode object, String field) {
+        JsonNode value = object.path(field);
+        if (!value.isTextual() || value.textValue().isBlank()) {
+            throw protocolError();
+        }
+        return value.textValue();
+    }
+
+    private static ContractException deadlineExceeded() {
+        return failure(ErrorCode.DEADLINE_EXCEEDED, "Task deadline exceeded", false);
+    }
+
+    private static ContractException protocolError() {
+        return failure(ErrorCode.LLM_PROTOCOL_ERROR, "Invalid LiteLLM response", false);
+    }
+
+    private static ContractException failure(ErrorCode code, String message, boolean retryable) {
+        return new ContractException(new ErrorInfo(code, message, retryable));
+    }
+}
