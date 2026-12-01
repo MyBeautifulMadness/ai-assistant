@@ -37,6 +37,10 @@ assistant:
     max-iterations: 20
   task:
     deadline: 5m
+  instructions:
+    skills-directories: ${SKILL_DIRECTORIES:.agents/skills}
   sandbox:
-    enabled: false
+    enabled: ${SANDBOX_ENABLED:false}
     workspace-root: ${WORKSPACE_ROOT:./workspace}
+    user-id: ${SANDBOX_UID:1000}
+    group-id: ${SANDBOX_GID:1000}
