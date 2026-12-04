@@ -20,7 +20,9 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Base64;
 import java.util.List;
 import java.util.UUID;
 
@@ -28,14 +30,23 @@ import java.util.UUID;
 final class DockerSandboxExecutor implements SandboxExecutor {
     static final String IMAGE =
         "docker.io/library/bash:5.2@sha256:2cf7ddaf5f6369c16a0359e3bd48e54ada211a2e4e90d87532ad2958d642bdd5";
+    static final String POWERSHELL_IMAGE =
+        "mcr.microsoft.com/powershell:7.4-ubuntu-22.04@sha256:62300a213a9293916333df2b014cd3a8f22fb0b0b65f2bb446aaf436bcf8c868";
     private static final String WORKSPACE = "/workspace";
     private static final String BASH = "/usr/local/bin/bash";
     // An empty IFS and disabled globbing preserve the script as one argument without
     // embedded double quotes in the Windows Docker CLI command line.
     private static final String BOOTSTRAP =
         "IFS= read -r -d '' script || exit 1; IFS=; set -f; exec /usr/local/bin/bash --noprofile --norc -c $script </dev/null";
+    // Read one line so execution does not depend on Docker forwarding an EOF.
+    private static final String POWERSHELL_BOOTSTRAP =
+        "$ErrorActionPreference = 'Stop'; "
+        + "$script = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String([Console]::ReadLine())); "
+        + "& ([ScriptBlock]::Create($script)); if ($null -ne $LASTEXITCODE) { exit $LASTEXITCODE }";
     private static final int MAX_COMMAND_BYTES = 16 * 1024;
-    private static final Duration MAX_TIMEOUT = Duration.ofSeconds(120);
+    static final int MAX_TIMEOUT_SECONDS = 120;
+    static final String TASK_LABEL = "com.aiassistant.sandbox.task";
+    private static final Duration MAX_TIMEOUT = Duration.ofSeconds(MAX_TIMEOUT_SECONDS);
     private static final Duration CLEANUP_TIMEOUT = Duration.ofSeconds(5);
     private static final Logger LOG = LoggerFactory.getLogger(DockerSandboxExecutor.class);
 
@@ -76,23 +87,21 @@ final class DockerSandboxExecutor implements SandboxExecutor {
         if (!enabled) {
             throw unavailable("Docker sandbox is disabled");
         }
-        if (request.getPlatform() != Platform.LINUX || request.getShell() != ShellType.BASH) {
-            throw failure(ErrorCode.UNSUPPORTED_PLATFORM, "Docker sandbox supports Linux Bash");
+        if (request.getPlatform() != Platform.LINUX) {
+            throw failure(ErrorCode.UNSUPPORTED_PLATFORM, "Docker sandbox requires Linux containers");
         }
-        byte[] script = scriptBytes(request.getCommand());
+        ShellType shell = request.getShell();
+        byte[] script = scriptBytes(request.getCommand(), shell);
         WorkspacePaths.WorkingDirectory directory = paths.workingDirectory(context, request.getCwd());
 
-        Duration requestTimeout = request.getTimeout();
-        Instant end = now.plus(requestTimeout.compareTo(MAX_TIMEOUT) < 0 ? requestTimeout : MAX_TIMEOUT);
-        if (context.getDeadline().isBefore(end)) {
-            end = context.getDeadline();
-        }
+        Duration timeout = minimum(request.getTimeout(), MAX_TIMEOUT);
+        long end = started + minimum(timeout, Duration.between(now, context.getDeadline())).toNanos();
 
         Path configParent = null;
         try {
             configParent = Files.createTempDirectory("assistant-sandbox-");
             // An isolated Docker config keeps local proxy settings and credentials out of the container.
-            return runContainer(configParent.resolve("cli"), directory, script, end, started);
+            return runContainer(configParent.resolve("cli"), directory, context.getTaskId(), shell, script, end, started);
         } catch (IOException ex) {
             throw unavailable("Unable to communicate with the local Docker sandbox");
         } catch (InterruptedException ex) {
@@ -109,15 +118,15 @@ final class DockerSandboxExecutor implements SandboxExecutor {
         }
     }
 
-    private ExecutionResult runContainer(Path config, WorkspacePaths.WorkingDirectory directory,
-            byte[] script, Instant end, long started) throws IOException, InterruptedException {
-        if (!Instant.now().isBefore(end)) {
+    private ExecutionResult runContainer(Path config, WorkspacePaths.WorkingDirectory directory, UUID taskId,
+            ShellType shell, byte[] script, long end, long started) throws IOException, InterruptedException {
+        if (end - System.nanoTime() <= 0) {
             return timedOut(started);
         }
         String name = "ai-assistant-sandbox-" + UUID.randomUUID();
         boolean confirmed = false;
         try {
-            var create = run(config, createCommand(name, directory), null, end);
+            var create = run(config, createCommand(name, directory, taskId, shell), null, end);
             if (create.timedOut()) {
                 return timedOut(started);
             }
@@ -144,9 +153,9 @@ final class DockerSandboxExecutor implements SandboxExecutor {
         }
     }
 
-    private DockerCli.Result run(Path config, List<String> args, byte[] input, Instant end)
+    private DockerCli.Result run(Path config, List<String> args, byte[] input, long end)
             throws IOException, InterruptedException {
-        return docker.run(config, args, input, Duration.between(Instant.now(), end));
+        return docker.run(config, args, input, Duration.ofNanos(end - System.nanoTime()));
     }
 
     private void remove(Path config, String name, boolean confirmed) {
@@ -178,21 +187,30 @@ final class DockerSandboxExecutor implements SandboxExecutor {
         return unavailable("Docker could not confirm sandbox cleanup");
     }
 
-    private List<String> createCommand(String name, WorkspacePaths.WorkingDirectory directory) {
+    private List<String> createCommand(String name, WorkspacePaths.WorkingDirectory directory, UUID taskId,
+            ShellType shell) {
         String source = "source=" + directory.workspace();
         if (source.indexOf(',') >= 0 || source.indexOf('"') >= 0 || source.indexOf('\n') >= 0 || source.indexOf('\r') >= 0) {
             source = '"' + source.replace("\"", "\"\"") + '"';
         }
         String mount = "type=bind," + source + ",target=" + WORKSPACE + ",bind-recursive=disabled";
         String cwd = directory.relativePath().isEmpty() ? WORKSPACE : WORKSPACE + "/" + directory.relativePath();
-        return List.of("container", "create", "--name", name, "--pull=never", "--interactive",
-            "--network=none", "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges=true",
+        var command = new ArrayList<>(List.of("container", "create", "--name", name,
+            "--label", TASK_LABEL + "=" + taskId, "--pull=never", "--interactive",
+            "--network=none", "--ipc=none", "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges=true",
             "--user=" + user, "--cpus=1", "--memory=128m", "--memory-swap=128m", "--pids-limit=64",
-            "--log-driver=none", "--no-healthcheck", "--mount", mount, "--workdir", cwd,
-            "--entrypoint", BASH, IMAGE, "--noprofile", "--norc", "-c", BOOTSTRAP);
+            "--log-driver=none", "--no-healthcheck", "--mount", mount, "--workdir", cwd));
+        command.addAll(switch (shell) {
+            case BASH -> List.of("--entrypoint", BASH, IMAGE, "--noprofile", "--norc", "-c", BOOTSTRAP);
+            case POWERSHELL -> List.of("--tmpfs", "/tmp:rw,noexec,nosuid,nodev,size=16m,mode=1777",
+                "--env", "HOME=/tmp", "--env", "POWERSHELL_TELEMETRY_OPTOUT=1",
+                "--entrypoint", "/opt/microsoft/powershell/7/pwsh", POWERSHELL_IMAGE,
+                "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", POWERSHELL_BOOTSTRAP);
+        });
+        return command;
     }
 
-    private static byte[] scriptBytes(String command) {
+    private static byte[] scriptBytes(String command, ShellType shell) {
         if (command.isBlank() || command.length() > MAX_COMMAND_BYTES || command.indexOf('\0') >= 0) {
             throw failure(ErrorCode.INVALID_ARGUMENT, "Invalid sandbox command");
         }
@@ -200,11 +218,18 @@ final class DockerSandboxExecutor implements SandboxExecutor {
         if (bytes.length > MAX_COMMAND_BYTES) {
             throw failure(ErrorCode.INVALID_ARGUMENT, "Sandbox command is too long");
         }
-        return Arrays.copyOf(bytes, bytes.length + 1);
+        return switch (shell) {
+            case BASH -> Arrays.copyOf(bytes, bytes.length + 1);
+            case POWERSHELL -> (Base64.getEncoder().encodeToString(bytes) + "\n").getBytes(StandardCharsets.US_ASCII);
+        };
     }
 
     private static ExecutionResult timedOut(long start) {
         return new ExecutionResult(null, "", "", true, false, elapsedMillis(start));
+    }
+
+    private static Duration minimum(Duration first, Duration second) {
+        return first.compareTo(second) <= 0 ? first : second;
     }
 
     private static long elapsedMillis(long start) {

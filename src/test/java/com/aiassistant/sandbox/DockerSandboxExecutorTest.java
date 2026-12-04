@@ -69,15 +69,20 @@ class DockerSandboxExecutorTest {
         Files.createDirectory(workspace.resolve("project files"));
         List<List<String>> commands = new ArrayList<>();
         String script = "printf 'inside container'";
+        var execution = context(owner, Instant.now().plusSeconds(30));
         when(docker.run(any(Path.class), anyList(), nullable(byte[].class), any(Duration.class)))
             .thenAnswer(invocation -> {
                 List<String> args = invocation.getArgument(1);
                 commands.add(args);
                 return switch (args.get(1)) {
                     case "create" -> {
-                        assertThat(args).contains("--network=none", "--read-only", "--cap-drop=ALL",
+                        assertThat(args).contains("--network=none", "--ipc=none", "--read-only", "--cap-drop=ALL",
                             "--security-opt=no-new-privileges=true", "--user=1001:1002", "--pull=never",
+                            "--cpus=1", "--memory=128m", "--memory-swap=128m", "--pids-limit=64",
                             "--entrypoint", "/usr/local/bin/bash", DockerSandboxExecutor.IMAGE);
+                        assertThat(args).noneMatch(arg -> arg.startsWith("--privileged"));
+                        assertThat(args.get(args.indexOf("--label") + 1)).isEqualTo(
+                            DockerSandboxExecutor.TASK_LABEL + "=" + execution.getTaskId());
                         assertThat(args.get(args.indexOf("--mount") + 1)).isEqualTo(
                             "type=bind,source=" + workspace + ",target=/workspace,bind-recursive=disabled");
                         assertThat(args.get(args.indexOf("--workdir") + 1)).isEqualTo("/workspace/project files");
@@ -96,7 +101,7 @@ class DockerSandboxExecutorTest {
                 };
             });
 
-        var result = sandbox.execute(request(script, "project files"), context(owner, Instant.now().plusSeconds(30)));
+        var result = sandbox.execute(request(script, "project files"), execution);
 
         assertThat(result.getExitCode()).isEqualTo(7);
         assertThat(result.getStdout()).isEqualTo("stdout");

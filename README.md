@@ -28,20 +28,73 @@
 
 При запуске Java из IDE передайте `LLM_BASE_URL=http://127.0.0.1:4000` и `LITELLM_MASTER_KEY` через окружение запуска. Spring Boot сам `.env` не загружает. Ключ провайдера используется в контейнере прокси.
 
-## Песочница Linux/Bash (B01)
+## Песочница Docker (B01, B04–B07)
 
-Песочница выполняет команду в отдельном контейнере с Linux и Bash. Для проверки нужен работающий локальный Docker Engine. На Windows запустите Docker Desktop в режиме Linux-контейнеров.
+Песочница запускает Bash или PowerShell 7.4 в отдельном Linux-контейнере. Для проверки нужны Java 21, Maven и локальный Docker Engine. На Windows используйте Docker Desktop в режиме Linux-контейнеров. Образ PowerShell рассчитан на Linux x86-64.
 
-```powershell
+```text
 docker pull docker.io/library/bash:5.2@sha256:2cf7ddaf5f6369c16a0359e3bd48e54ada211a2e4e90d87532ad2958d642bdd5
-$env:RUN_DOCKER_SANDBOX_TESTS = 'true'
-mvn -B -Dtest=DockerSandboxSmokeTest test
-Remove-Item Env:RUN_DOCKER_SANDBOX_TESTS
+docker pull mcr.microsoft.com/powershell:7.4-ubuntu-22.04@sha256:62300a213a9293916333df2b014cd3a8f22fb0b0b65f2bb446aaf436bcf8c868
 ```
 
-Тест создаёт временную папку, запускает команду и проверяет, что результат записан в эту папку. Доступ к базе данных и ключи LiteLLM для теста не нужны.
+На Windows запустите тесты из PowerShell.
+
+```powershell
+$env:RUN_DOCKER_SANDBOX_TESTS = 'true'
+try { mvn -B verify } finally { Remove-Item Env:RUN_DOCKER_SANDBOX_TESTS }
+```
+
+На Linux запустите ту же проверку из Bash.
+
+```bash
+RUN_DOCKER_SANDBOX_TESTS=true mvn -B verify
+```
+
+Тесты используют временный workspace и заданную последовательность ответов модели. Для них достаточно локального Docker и загруженных образов песочницы.
 
 Для запуска приложения с песочницей передайте `SANDBOX_ENABLED=true` и `WORKSPACE_ROOT` в окружение Java. Сервер ожидает заранее созданную папку `WORKSPACE_ROOT/<ownerId>/<workspaceId>`. На Linux задайте `SANDBOX_UID` и `SANDBOX_GID` пользователя с доступом к этой папке.
+
+Контейнер получает один bind mount с каталогом workspace и отключённым рекурсивным подключением подмонтированных файловых систем. Корневая файловая система доступна только для чтения. PowerShell использует временный `/tmp` размером до 16 МиБ. Docker запускает процесс с непривилегированным UID, отключает внешнюю сеть, убирает `/dev/shm`, снимает capabilities и запрещает повышение привилегий. Лимиты на контейнер составляют квоту одного CPU, 128 МиБ RAM без дополнительного swap и 64 PID. Сохраняется до 32 КиБ отдельно для stdout и stderr.
+
+## Инструменты агента (B04)
+
+Модель получает из реестра JSON Schema для файловых инструментов и `execute_shell`. У `execute_shell` обязателен `command`. Параметр `shell` принимает `bash` (по умолчанию) или `powershell`. Параметр `cwd` задаёт путь относительно корня рабочей папки и по умолчанию совпадает с текущим каталогом задачи. `timeoutSeconds` принимает значения от 1 до 120, по умолчанию 30. Остаток времени задачи может сократить этот лимит. При истечении времени Docker-контейнер удаляется, инструмент возвращает `TIMEOUT`. Ненулевой код выхода возвращается вместе с выводом и ошибкой `TOOL_FAILED`.
+
+## Демонстрация и протокол проверки (B06–B07)
+
+- **T03.** Агент загружает вложенный `AGENTS.md` и `SKILL.md`, создаёт, редактирует и читает файл, строит дерево каталога. Попытка прочитать `../.env` возвращает `ACCESS_DENIED`.
+- **T04.** Bash проверяет ограничения CPU, RAM и процессов, отсутствие внешних сетевых интерфейсов, доступа к Docker socket, тестовому файлу с секретом и переменной окружения хоста. Вывод обрезается по лимиту. Отдельная команда запускается, превышает таймаут, а тест подтверждает удаление её контейнера. PowerShell 7 читает файл, изменённый агентом, из ожидаемого рабочего каталога.
+
+Прогоны от 3 декабря 2026 года использовали Docker Engine 29.9.3, Bash 5.2.37 и PowerShell 7.4.6 внутри Linux-контейнеров.
+
+| Где запущен Java-оркестратор | Где запущены команды | Результат |
+|---|---|---|
+| Windows 11 Pro x86-64, сборка 26300 | Docker Desktop, Linux на WSL2 | 66 тестов прошли, включая T03 и T04. Два теста символических ссылок пропущены из-за прав хоста. |
+| Ubuntu 24.04.5 x86-64 в контейнере с Linux-ядром WSL2 6.18.58.1 | Docker Desktop, отдельные Linux-контейнеры | Все 68 тестов прошли, включая T03 и T04. |
+
+Отдельный прогон под ядром Windows выполнен 3 декабря 2026 года в Windows Sandbox с отключённой сетью. Гостевая ОС сообщила версию `Microsoft Windows 10.0.26100` (x64), PowerShell — `7.7.0`. Запись и чтение файла во временном каталоге гостя прошли. Тестовый процесс остановлен после таймаута 2 секунды. Входные файлы подключались только для чтения, JSON-отчёт записался в выделенную папку результатов. [Параметры Windows Sandbox](https://learn.microsoft.com/en-us/windows/security/application-security/application-isolation/windows-sandbox/windows-sandbox-configure-using-wsb-file)
+
+Для отдельной проверки скопируйте `scripts/verify-windows-powershell.ps1` в изолированную Windows с установленной PowerShell 7. Запустите скрипт внутри гостевой системы и сохраните JSON из стандартного вывода в протоколе.
+
+```powershell
+pwsh -NoProfile -File .\verify-windows-powershell.ps1 -Environment 'Windows Sandbox'
+```
+
+Для отдельной VM передайте `-Environment 'Windows VM'`. Скрипт проверяет ОС, работает во временном каталоге гостя и останавливает запущенный им процесс по таймауту.
+
+### Сквозной тест `execute_shell` под Windows
+
+На Windows с включённой Windows Sandbox и доступной командой `wsb.exe` укажите каталог распакованного ZIP PowerShell 7 с `pwsh.exe`. Тест запустит собственный сеанс Windows Sandbox с отключённой сетью. [CLI Windows Sandbox](https://learn.microsoft.com/en-us/windows/security/application-security/application-isolation/windows-sandbox/windows-sandbox-cli)
+
+```powershell
+$env:WINDOWS_SANDBOX_PWSH_HOME = 'C:\Tools\PowerShell-7'
+$env:RUN_WINDOWS_SANDBOX_TESTS = 'true'
+try { mvn -B -Dtest=WindowsSandboxSmokeTest test } finally { Remove-Item Env:RUN_WINDOWS_SANDBOX_TESTS }
+```
+
+Этот сценарий использует реальный `DefaultAgent`, реестр, проверку аргументов и `execute_shell`. Заданный ответ модели инициирует два вызова. PowerShell сначала записывает и читает файл в workspace, а агент получает stdout и код выхода 0. Второй вызов возвращает `TIMEOUT` после лимита 5 секунд. Тест проверяет, что команда успела стартовать, сеанс песочницы остановлен и отложенный файл не создан.
+
+Прогон с PowerShell 7.7.0 прошёл 3 декабря 2026 года. Адаптер Windows Sandbox находится в тестовом коде и принимает только две фиксированные команды этого сценария. Штатный сервис выполняет команды через Docker-бэкенд Linux.
 
 ## Инструкции и навыки (B03)
 
