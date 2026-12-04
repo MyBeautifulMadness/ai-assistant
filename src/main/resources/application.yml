@@ -37,6 +37,25 @@ assistant:
     max-iterations: 20
   task:
     deadline: 5m
+    worker:
+      enabled: ${TASK_WORKER_ENABLED:false}
+  owner:
+    id: ${OWNER_ID:}
+    workspace-id: ${WORKSPACE_ID:}
+    cli-token: ${CLI_TOKEN:}
+  telegram:
+    enabled: ${TELEGRAM_ENABLED:false}
+    token: ${TELEGRAM_BOT_TOKEN:}
+    user-id: ${TELEGRAM_USER_ID:}
+    chat-id: ${TELEGRAM_CHAT_ID:}
+  calendar:
+    google:
+      calendar-id: ${GOOGLE_CALENDAR_ID:primary}
+      client-id: ${GOOGLE_CALENDAR_CLIENT_ID:}
+      client-secret: ${GOOGLE_CALENDAR_CLIENT_SECRET:}
+      refresh-token: ${GOOGLE_CALENDAR_REFRESH_TOKEN:}
+    external:
+      region: ${EXTERNAL_CALENDAR_REGION:england-and-wales}
   sandbox:
     enabled: false
     workspace-root: ${WORKSPACE_ROOT:./workspace}

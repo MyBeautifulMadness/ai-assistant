@@ -1,0 +1,188 @@
+package com.aiassistant.tasks;
+
+import com.aiassistant.contracts.agent.AgentRequest;
+import com.aiassistant.contracts.agent.AgentResult;
+import com.aiassistant.contracts.common.ContractException;
+import com.aiassistant.contracts.common.ErrorCode;
+import com.aiassistant.contracts.common.ErrorInfo;
+import com.aiassistant.contracts.common.ExecutionContext;
+import com.aiassistant.contracts.common.Page;
+import com.aiassistant.contracts.common.PageRequest;
+import com.aiassistant.contracts.memory.ConversationService;
+import com.aiassistant.contracts.task.Channel;
+import com.aiassistant.contracts.task.ClaimedTask;
+import com.aiassistant.contracts.task.SubmitTaskRequest;
+import com.aiassistant.contracts.task.TaskService;
+import com.aiassistant.contracts.task.TaskStatus;
+import com.aiassistant.contracts.task.TaskView;
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.OffsetDateTime;
+import java.util.Optional;
+import java.util.UUID;
+
+@Service
+class JdbcTaskService implements TaskService {
+    private static final long CLAIM_LOCK = 1409694610L;
+    private final JdbcTemplate db;
+    private final ConversationService conversations;
+    private final ObjectMapper json;
+    private final long deadlineMillis;
+
+    JdbcTaskService(JdbcTemplate db, ConversationService conversations, ObjectMapper json,
+            @Value("${assistant.task.deadline:5m}") Duration deadline) {
+        this.db = db;
+        this.conversations = conversations;
+        this.json = json;
+        deadlineMillis = deadline.toMillis();
+        if (deadlineMillis <= 0) {
+            throw new IllegalArgumentException("Task deadline must be positive");
+        }
+    }
+
+    @Override
+    @Transactional
+    public TaskView submit(UUID ownerId, SubmitTaskRequest request) {
+        String key = request.getIdempotencyKey();
+        if (key.length() > 128 || key.indexOf(0) >= 0 || request.getText().indexOf(0) >= 0) {
+            throw error(ErrorCode.INVALID_ARGUMENT, "Invalid task text or idempotency key");
+        }
+        UUID conversationId = request.getConversationId();
+        conversations.get(ownerId, conversationId);
+        var inserted = db.query("""
+            INSERT INTO tasks (id, owner_id, conversation_id, workspace_id, source, idempotency_key, text, trace_id)
+            SELECT ?, owner_id, id, workspace_id, ?, ?, ?, ?
+            FROM conversations WHERE owner_id = ? AND id = ?
+            ON CONFLICT (owner_id, source, idempotency_key) DO NOTHING
+            RETURNING *
+            """, this::view, UUID.randomUUID(), request.getSource().name(), key, request.getText(),
+            UUID.randomUUID().toString().replace("-", ""), ownerId, conversationId);
+        if (!inserted.isEmpty()) {
+            return inserted.getFirst();
+        }
+        return db.query("""
+            SELECT * FROM tasks WHERE owner_id = ? AND source = ? AND idempotency_key = ?
+            """, (rs, row) -> {
+                if (!conversationId.equals(rs.getObject("conversation_id", UUID.class))
+                        || !request.getText().equals(rs.getString("text"))) {
+                    throw error(ErrorCode.CONFLICT, "Idempotency key already belongs to a different request");
+                }
+                return view(rs, row);
+            }, ownerId, request.getSource().name(), key).stream().findFirst()
+            .orElseThrow(() -> error(ErrorCode.NOT_FOUND, "Conversation not found"));
+    }
+
+    @Override
+    public TaskView get(UUID ownerId, UUID taskId) {
+        return db.query("SELECT * FROM tasks WHERE owner_id = ? AND id = ?", this::view, ownerId, taskId)
+            .stream().findFirst().orElseThrow(() -> error(ErrorCode.NOT_FOUND, "Task not found"));
+    }
+
+    @Override
+    public Page<TaskView> list(UUID ownerId, UUID conversationId, PageRequest page) {
+        conversations.get(ownerId, conversationId);
+        var rows = db.query("""
+            SELECT * FROM tasks WHERE owner_id = ? AND conversation_id = ?
+            ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?
+            """, this::view, ownerId, conversationId, page.getLimit() + 1, page.getOffset());
+        int size = Math.min(rows.size(), page.getLimit());
+        return new Page<>(rows.subList(0, size), page.getOffset(), rows.size() > size);
+    }
+
+    @Override
+    @Transactional
+    public Optional<ClaimedTask> claimNext() {
+        if (!Boolean.TRUE.equals(db.queryForObject("SELECT pg_try_advisory_xact_lock(?)", Boolean.class, CLAIM_LOCK))) {
+            return Optional.empty();
+        }
+        return db.query("""
+            WITH next_task AS (
+                SELECT id FROM tasks
+                WHERE status = 'QUEUED' AND NOT EXISTS (SELECT 1 FROM tasks WHERE status = 'RUNNING')
+                ORDER BY created_at, id LIMIT 1 FOR UPDATE SKIP LOCKED
+            )
+            UPDATE tasks SET status = 'RUNNING', started_at = statement_timestamp(),
+                deadline = statement_timestamp() + (? * INTERVAL '1 millisecond')
+            FROM next_task WHERE tasks.id = next_task.id RETURNING tasks.*
+            """, (rs, row) -> {
+                var context = new ExecutionContext(rs.getObject("owner_id", UUID.class),
+                    rs.getObject("conversation_id", UUID.class), rs.getObject("id", UUID.class),
+                    rs.getString("trace_id"), rs.getObject("workspace_id", UUID.class), rs.getString("cwd"),
+                    instant(rs, "deadline"));
+                return new ClaimedTask(new AgentRequest(context, rs.getString("text")),
+                    Channel.valueOf(rs.getString("source")));
+            }, deadlineMillis).stream().findFirst();
+    }
+
+    @Override
+    public void succeed(UUID taskId, AgentResult result) {
+        if (result.getIterations() <= 0) {
+            throw error(ErrorCode.INVALID_ARGUMENT, "Agent result must contain a positive iteration count");
+        }
+        requireRunning(db.update("""
+            UPDATE tasks SET status = 'SUCCEEDED', answer = ?, iterations = ?,
+                finished_at = GREATEST(started_at, statement_timestamp()) WHERE id = ? AND status = 'RUNNING'
+            """, result.getAnswer(), result.getIterations(), taskId));
+    }
+
+    @Override
+    public void fail(UUID taskId, ErrorInfo error) {
+        requireRunning(db.update("""
+            UPDATE tasks SET status = 'FAILED', error = CAST(? AS jsonb),
+                finished_at = GREATEST(started_at, statement_timestamp()) WHERE id = ? AND status = 'RUNNING'
+            """, encode(error), taskId));
+    }
+
+    @Override
+    public int recoverInterrupted() {
+        var error = new ErrorInfo(ErrorCode.INTERRUPTED, "Worker restarted; external effects may be unknown", false);
+        return db.update("""
+            UPDATE tasks SET status = 'FAILED', error = CAST(? AS jsonb),
+                finished_at = GREATEST(started_at, statement_timestamp()) WHERE status = 'RUNNING'
+            """, encode(error));
+    }
+
+    private TaskView view(ResultSet rs, int row) throws SQLException {
+        String stored = rs.getString("error");
+        try {
+            return new TaskView(rs.getObject("id", UUID.class), rs.getObject("conversation_id", UUID.class),
+                Channel.valueOf(rs.getString("source")), TaskStatus.valueOf(rs.getString("status")),
+                rs.getString("answer"), stored == null ? null : json.readValue(stored, ErrorInfo.class),
+                instant(rs, "created_at"), instant(rs, "started_at"), instant(rs, "finished_at"));
+        } catch (JsonProcessingException e) {
+            throw new SQLException("Invalid stored task error", e);
+        }
+    }
+
+    private String encode(ErrorInfo error) {
+        try {
+            return json.writeValueAsString(error);
+        } catch (JsonProcessingException e) {
+            throw new IllegalStateException("Unable to serialize task error", e);
+        }
+    }
+
+    private static Instant instant(ResultSet rs, String column) throws SQLException {
+        var timestamp = rs.getObject(column, OffsetDateTime.class);
+        return timestamp == null ? null : timestamp.toInstant();
+    }
+
+    private static void requireRunning(int updated) {
+        if (updated != 1) {
+            throw error(ErrorCode.CONFLICT, "Task is not running");
+        }
+    }
+
+    private static ContractException error(ErrorCode code, String message) {
+        return new ContractException(new ErrorInfo(code, message, false));
+    }
+}

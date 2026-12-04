@@ -1,0 +1,115 @@
+package com.aiassistant.interfaces.telegram;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.stereotype.Component;
+
+import java.io.IOException;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.concurrent.atomic.AtomicReference;
+
+@Component
+@ConditionalOnProperty(name = "assistant.telegram.enabled", havingValue = "true")
+class TelegramClient {
+    private static final int MESSAGE_SIZE = 3900;
+    private final HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build();
+    private final ObjectMapper json;
+    private final String base;
+    private final AtomicReference<Instant> sendAfter = new AtomicReference<>(Instant.MIN);
+
+    TelegramClient(ObjectMapper json, @Value("${assistant.telegram.token:}") String token) {
+        if (!token.matches("[0-9]+:[A-Za-z0-9_-]+")) {
+            throw new IllegalArgumentException("TELEGRAM_BOT_TOKEN must be configured for Telegram");
+        }
+        this.json = json;
+        this.base = "https://api.telegram.org/bot" + token + "/";
+    }
+
+    JsonNode updates(Long offset) throws Failure, InterruptedException {
+        var args = json.createObjectNode().put("timeout", 10).put("limit", 25);
+        args.putArray("allowed_updates").add("message");
+        if (offset != null) {
+            args.put("offset", offset);
+        }
+        JsonNode result = call("getUpdates", args);
+        if (!result.isArray()) {
+            throw new Failure(2);
+        }
+        return result;
+    }
+
+    void send(long chat, String text) throws Failure, InterruptedException {
+        for (int start = 0; start < text.length();) {
+            int end = Math.min(start + MESSAGE_SIZE, text.length());
+            if (end < text.length() && Character.isHighSurrogate(text.charAt(end - 1))) {
+                end--;
+            }
+            String part = text.substring(start, end);
+            if (!part.isBlank()) {
+                Instant now = Instant.now();
+                if (now.isBefore(sendAfter.get())) {
+                    throw new Failure(Math.max(2, Duration.between(now, sendAfter.get()).toSeconds() + 1), true, true);
+                }
+                try {
+                    call("sendMessage", json.createObjectNode().put("chat_id", chat).put("text", part));
+                } catch (Failure e) {
+                    if (e.rateLimited()) {
+                        Instant until = Instant.now().plusSeconds(e.retrySeconds());
+                        sendAfter.accumulateAndGet(until, (previous, next) -> previous.isAfter(next) ? previous : next);
+                    }
+                    throw e;
+                }
+            }
+            start = end;
+        }
+    }
+
+    private JsonNode call(String method, JsonNode args) throws Failure, InterruptedException {
+        HttpRequest request = HttpRequest.newBuilder(URI.create(base + method)).timeout(Duration.ofSeconds(20))
+            .header("Content-Type", "application/json")
+            .POST(HttpRequest.BodyPublishers.ofString(args.toString())).build();
+        try {
+            var response = http.send(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+            var body = json.readTree(response.body());
+            if (body != null && response.statusCode() == 200 && body.path("ok").asBoolean()) {
+                return body.path("result");
+            }
+            long retry = body == null ? 2 : body.path("parameters").path("retry_after").asLong(2);
+            int status = body == null ? response.statusCode() : body.path("error_code").asInt(response.statusCode());
+            boolean retryable = status < 400 || status == 408 || status == 429 || status >= 500;
+            throw new Failure(Math.clamp(retry, 2, 3600), retryable, status == 429);
+        } catch (IOException e) {
+            // The request URL contains the bot token. Keep it out of logs and exceptions.
+            throw new Failure(2);
+        }
+    }
+
+    static final class Failure extends Exception {
+        private final long retrySeconds;
+        private final boolean retryable;
+        private final boolean rateLimited;
+
+        Failure(long retrySeconds) {
+            this(retrySeconds, true, false);
+        }
+
+        Failure(long retrySeconds, boolean retryable, boolean rateLimited) {
+            super("Telegram request failed");
+            this.retrySeconds = retrySeconds;
+            this.retryable = retryable;
+            this.rateLimited = rateLimited;
+        }
+
+        long retrySeconds() { return retrySeconds; }
+        boolean retryable() { return retryable; }
+        boolean rateLimited() { return rateLimited; }
+    }
+}

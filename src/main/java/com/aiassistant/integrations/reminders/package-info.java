@@ -1,2 +1,2 @@
-/** Owner 4: reminder scheduler/tools (D06). Implementation deliberately pending. */
+/** Durable reminder scheduling, delivery, and native agent tools (D06). */
 package com.aiassistant.integrations.reminders;
