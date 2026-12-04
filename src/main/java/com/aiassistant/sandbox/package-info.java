@@ -1,2 +1,2 @@
-/** Owner 2: isolated executor (B01, B05–B06). Implementation deliberately pending. */
+/** Workspace boundaries and isolated command execution. */
 package com.aiassistant.sandbox;

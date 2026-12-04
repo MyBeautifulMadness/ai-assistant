@@ -14,8 +14,8 @@ final class ToolArgumentsSchema {
             "object", Set.of("properties", "required", "additionalProperties"),
             "array", Set.of("items"),
             "string", Set.of(),
-            "integer", Set.of(),
-            "number", Set.of(),
+            "integer", Set.of("minimum", "maximum"),
+            "number", Set.of("minimum", "maximum"),
             "boolean", Set.of(),
             "null", Set.of());
 
@@ -42,6 +42,11 @@ final class ToolArgumentsSchema {
                         throw invalidSchema();
                     }
                 }
+                case "minimum", "maximum" -> {
+                    if (!keywords.contains(field.getKey()) || !field.getValue().isNumber()) {
+                        throw invalidSchema();
+                    }
+                }
                 default -> {
                     if (!keywords.contains(field.getKey())) {
                         throw invalidSchema();
@@ -54,6 +59,10 @@ final class ToolArgumentsSchema {
         }
         if (schema.has("items")) {
             checkSchema(schema.get("items"));
+        }
+        if (schema.has("minimum") && schema.has("maximum")
+                && schema.get("minimum").decimalValue().compareTo(schema.get("maximum").decimalValue()) > 0) {
+            throw invalidSchema();
         }
     }
 
@@ -90,12 +99,19 @@ final class ToolArgumentsSchema {
             case "object" -> value.isObject() && acceptsObject(schema, value);
             case "array" -> value.isArray() && acceptsItems(schema.path("items"), value);
             case "string" -> value.isTextual();
-            case "integer" -> value.isNumber() && value.decimalValue().stripTrailingZeros().scale() <= 0;
-            case "number" -> value.isNumber();
+            case "integer" -> value.isNumber() && value.decimalValue().stripTrailingZeros().scale() <= 0
+                    && acceptsBounds(schema, value);
+            case "number" -> value.isNumber() && acceptsBounds(schema, value);
             case "boolean" -> value.isBoolean();
             case "null" -> value.isNull();
             default -> false;
         };
+    }
+
+    private static boolean acceptsBounds(JsonNode schema, JsonNode value) {
+        var number = value.decimalValue();
+        return (!schema.has("minimum") || number.compareTo(schema.get("minimum").decimalValue()) >= 0)
+                && (!schema.has("maximum") || number.compareTo(schema.get("maximum").decimalValue()) <= 0);
     }
 
     private static boolean acceptsObject(JsonNode schema, JsonNode value) {

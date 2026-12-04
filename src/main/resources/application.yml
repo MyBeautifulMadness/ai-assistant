@@ -56,6 +56,10 @@ assistant:
       refresh-token: ${GOOGLE_CALENDAR_REFRESH_TOKEN:}
     external:
       region: ${EXTERNAL_CALENDAR_REGION:england-and-wales}
+  instructions:
+    skills-directories: ${SKILL_DIRECTORIES:.agents/skills}
   sandbox:
-    enabled: false
+    enabled: ${SANDBOX_ENABLED:false}
     workspace-root: ${WORKSPACE_ROOT:./workspace}
+    user-id: ${SANDBOX_UID:1000}
+    group-id: ${SANDBOX_GID:1000}
