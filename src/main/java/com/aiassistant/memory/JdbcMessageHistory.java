@@ -105,6 +105,10 @@ public class JdbcMessageHistory {
             WHERE context_summaries.through_sequence < EXCLUDED.through_sequence
             """, context.getConversationId(), context.getOwnerId(), summary.getThroughSequence(), summary.getText());
     }
+    void requireTask(ExecutionContext context) {
+        conversationSequence(context, false);
+    }
+
     private long conversationSequence(ExecutionContext context, boolean lock) {
         String query = """
             SELECT c.next_sequence FROM conversations c JOIN tasks t ON t.conversation_id = c.id

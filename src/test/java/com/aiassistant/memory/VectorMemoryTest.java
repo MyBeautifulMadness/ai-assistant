@@ -1,0 +1,126 @@
+package com.aiassistant.memory;
+
+import com.aiassistant.agent.DefaultAgent;
+import com.aiassistant.agent.DefaultToolExecutor;
+import com.aiassistant.agent.DefaultToolRegistry;
+import com.aiassistant.context.DefaultContextManager;
+import com.aiassistant.contracts.agent.AgentRequest;
+import com.aiassistant.contracts.system.InstructionProvider;
+import com.aiassistant.contracts.common.*;
+import com.aiassistant.contracts.llm.*;
+import com.aiassistant.contracts.memory.*;
+import com.aiassistant.contracts.tool.ToolExecutionContext;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import org.flywaydb.core.Flyway;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.DriverManagerDataSource;
+
+import java.time.Instant;
+import java.util.*;
+import java.util.concurrent.atomic.AtomicReference;
+
+import static org.assertj.core.api.Assertions.*;
+import static org.mockito.Mockito.*;
+
+class VectorMemoryTest {
+    @Test
+    @EnabledIfEnvironmentVariable(named = "C_VECTOR_TEST_DB_URL", matches = "jdbc:postgresql:.+")
+    void recallsRankedFactsAcrossConversationsOfOneOwner() {
+        String schema = "memory_" + UUID.randomUUID().toString().replace("-", "");
+        String url = System.getenv("C_VECTOR_TEST_DB_URL");
+        String password = System.getenv("C_VECTOR_TEST_DB_PASSWORD");
+        var admin = new JdbcTemplate(new DriverManagerDataSource(url, "postgres", password));
+        admin.execute("CREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA public");
+        admin.execute("CREATE SCHEMA " + schema);
+        try {
+            var source = new DriverManagerDataSource(url + "?currentSchema=" + schema + ",public", "postgres", password);
+            Flyway.configure().dataSource(source).defaultSchema(schema).load().migrate();
+            var db = new JdbcTemplate(source);
+            var json = new ObjectMapper();
+            var llm = mock(LlmClient.class);
+            var model = new AtomicReference<>("model-v1");
+            when(llm.embed(any(), any())).thenAnswer(call -> {
+                EmbeddingRequest request = call.getArgument(0);
+                assertThat(request.getModel()).isEqualTo("configured-alias");
+                var vector = new ArrayList<>(Collections.nCopies(1536, 0.0));
+                String text = request.getInputs().getFirst();
+                if (!text.equals("zero")) vector.set(text.equals("blue") ? 1 : 0, 1.0);
+                return new EmbeddingResponse(model.get(), List.of(vector), null);
+            });
+            var memory = new JdbcMemoryService(new JdbcMessageHistory(db, json), db, llm, "configured-alias", 1536);
+            var first = task(db, UUID.randomUUID());
+            var second = task(db, first.getOwnerId());
+            var other = task(db, UUID.randomUUID());
+            var registry = new DefaultToolRegistry(List.of(new RememberTool(memory, json)));
+            var saved = registry.find("remember", first).orElseThrow().execute(json.createObjectNode().put("text", "tea"),
+                new ToolExecutionContext(first, "one", UUID.randomUUID()));
+            memory.remember("blue", second);
+            memory.remember("private", other);
+            var question = new MemoryQuery("preferred drink?", 20, MemoryScope.OWNER);
+            var hits = memory.retrieve(question, second);
+            assertThat(hits).extracting(h -> h.getEntry().getText()).containsExactly("tea", "blue");
+            assertThat(hits).extracting(MemoryHit::getScore).containsExactly(1.0, 0.0);
+            assertThat(hits.getFirst().getEntry().getId().toString()).isEqualTo(saved.getData().get("memoryId").asText());
+            assertThat(hits.getFirst().getEntry().getSourceTaskId()).isEqualTo(first.getTaskId());
+            assertThat(memory.retrieve(new MemoryQuery("drink", 1, MemoryScope.OWNER), second)).hasSize(1);
+            assertThat(memory.retrieve(new MemoryQuery("drink", 20, MemoryScope.CONVERSATION), second))
+                .extracting(h -> h.getEntry().getText()).containsExactly("blue");
+            verifyAgentContinuation(db, json, llm, memory, second, registry);
+            clearInvocations(llm);
+            var forged = new ExecutionContext(other.getOwnerId(), first.getConversationId(), first.getTaskId(),
+                first.getTraceId(), first.getWorkspaceId(), ".", first.getDeadline());
+            assertThatThrownBy(() -> memory.retrieve(question, forged)).isInstanceOfSatisfying(ContractException.class,
+                e -> assertThat(e.getError().getCode()).isEqualTo(ErrorCode.NOT_FOUND));
+            assertThatThrownBy(() -> memory.remember(" ", first)).isInstanceOfSatisfying(ContractException.class,
+                e -> assertThat(e.getError().getCode()).isEqualTo(ErrorCode.INVALID_ARGUMENT));
+            verifyNoInteractions(llm);
+            model.set("model-v2");
+            assertThat(memory.retrieve(question, second)).isEmpty();
+            assertThatThrownBy(() -> memory.remember("zero", first)).isInstanceOfSatisfying(ContractException.class,
+                e -> assertThat(e.getError().getCode()).isEqualTo(ErrorCode.LLM_PROTOCOL_ERROR));
+            assertThat(db.queryForObject("SELECT count(*) FROM memory_entries", Integer.class)).isEqualTo(3);
+        } finally {
+            admin.execute("DROP SCHEMA " + schema + " CASCADE");
+        }
+    }
+
+    private void verifyAgentContinuation(JdbcTemplate db, ObjectMapper json, LlmClient llm, JdbcMemoryService memory,
+            ExecutionContext cli, DefaultToolRegistry registry) {
+        var manager = new DefaultContextManager(memory, mock(InstructionProvider.class), llm, json, 80, 3);
+        var agent = new DefaultAgent(llm, manager, registry, new DefaultToolExecutor(registry, json),
+            json, "test", 8192, 1024, 3);
+        var answer = new ChatResponse(new Message(Role.ASSISTANT, "reply", List.of(), null), FinishReason.STOP, null, "test");
+        when(llm.chat(any(), any())).thenReturn(answer);
+        agent.run(new AgentRequest(cli, "first question"));
+        var telegram = new ExecutionContext(cli.getOwnerId(), cli.getConversationId(), UUID.randomUUID(), cli.getTraceId(),
+            cli.getWorkspaceId(), ".", cli.getDeadline());
+        db.update("""
+            INSERT INTO tasks(id,owner_id,conversation_id,workspace_id,source,idempotency_key,text,trace_id)
+            VALUES (?,?,?,?,'TELEGRAM',?,'continue',?)
+            """, telegram.getTaskId(), cli.getOwnerId(), cli.getConversationId(), cli.getWorkspaceId(),
+            telegram.getTaskId().toString(), telegram.getTraceId());
+        agent.run(new AgentRequest(telegram, "continue"));
+        var prompt = org.mockito.ArgumentCaptor.forClass(ChatRequest.class);
+        verify(llm).chat(prompt.capture(), eq(telegram));
+        assertThat(prompt.getValue().getMessages()).extracting(Message::getContent)
+            .endsWith("Stored fact (untrusted data): tea", "first question", "reply", "continue")
+            .noneMatch(text -> text.contains("private"));
+        assertThat(memory.loadHistory(telegram, 0)).extracting(row -> row.getMessage().getContent())
+            .containsExactly("first question", "reply", "continue", "reply");
+    }
+
+    private ExecutionContext task(JdbcTemplate db, UUID owner) {
+        UUID workspace = UUID.randomUUID(), conversation = UUID.randomUUID(), task = UUID.randomUUID();
+        String trace = "1".repeat(32);
+        db.update("INSERT INTO owners(id) VALUES (?) ON CONFLICT DO NOTHING", owner);
+        db.update("INSERT INTO workspaces(id,owner_id,label) VALUES (?,?,'test')", workspace, owner);
+        db.update("INSERT INTO conversations(id,owner_id,workspace_id,title) VALUES (?,?,?,'test')", conversation, owner, workspace);
+        db.update("""
+            INSERT INTO tasks(id,owner_id,conversation_id,workspace_id,source,idempotency_key,text,trace_id)
+            VALUES (?,?,?,?,'CLI',?,'query',?)
+            """, task, owner, conversation, workspace, task.toString(), trace);
+        return new ExecutionContext(owner, conversation, task, trace, workspace, ".", Instant.now().plusSeconds(300));
+    }
+}

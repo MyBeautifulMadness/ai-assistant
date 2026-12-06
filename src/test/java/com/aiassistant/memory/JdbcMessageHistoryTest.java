@@ -116,7 +116,9 @@ class JdbcMessageHistoryTest {
             var context = new ExecutionContext(old.getOwnerId(), old.getConversationId(), task, old.getTraceId(),
                 old.getWorkspaceId(), ".", Instant.now().plusSeconds(60));
             var llm = new LiteLlmClient(mapper, "http://127.0.0.1:" + proxy.getAddress().getPort(), "", 1536);
-            var manager = new DefaultContextManager(history, mock(InstructionProvider.class), llm, mapper, 70, 3);
+            var memory = org.mockito.Mockito.spy(new JdbcMemoryService(history, db, llm, "embedding", 1536));
+            org.mockito.Mockito.doReturn(List.of()).when(memory).retrieve(org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any());
+            var manager = new DefaultContextManager(memory, mock(InstructionProvider.class), llm, mapper, 70, 3);
             tx.executeWithoutResult(s -> manager.begin(new AgentRequest(context, "continue")));
             var request = new ContextRequest("test", List.of(), 1900, 100);
             var prepared = manager.prepare(request, context);

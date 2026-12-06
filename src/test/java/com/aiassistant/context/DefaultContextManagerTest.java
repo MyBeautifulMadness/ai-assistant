@@ -5,7 +5,7 @@ import com.aiassistant.contracts.llm.*;
 import com.aiassistant.contracts.memory.*;
 import com.aiassistant.contracts.system.InstructionProvider;
 import com.aiassistant.contracts.tool.ToolDefinition;
-import com.aiassistant.memory.JdbcMessageHistory;
+
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
@@ -18,7 +18,7 @@ import static org.assertj.core.api.Assertions.*;
 import static org.mockito.Mockito.*;
 
 class DefaultContextManagerTest {
-    private final JdbcMessageHistory history = mock(JdbcMessageHistory.class);
+    private final MemoryService history = mock(MemoryService.class);
     private final LlmClient llm = mock(LlmClient.class);
     private final ObjectMapper json = new ObjectMapper();
     private final DefaultContextManager manager = new DefaultContextManager(history, mock(InstructionProvider.class),
@@ -82,6 +82,42 @@ class DefaultContextManagerTest {
         assertThat(prepared.getMessages()).hasSize(3).endsWith(current).doesNotContain(broken);
         assertThat(prepared.getMessages().get(1).getContent()).contains("old summary");
         verifyNoInteractions(llm);
+    }
+
+    @Test
+    void largeFactIsDroppedBeforeCompactionAndSmallFactSurvivesToolIterations() {
+        var oversized = new MemoryEntry(UUID.randomUUID(), ctx.getOwnerId(), old, old, "x".repeat(4000), Instant.now());
+        var small = new MemoryEntry(UUID.randomUUID(), ctx.getOwnerId(), old, old, "tea", Instant.now());
+        when(history.retrieve(any(), eq(ctx))).thenReturn(List.of(new MemoryHit(oversized, 1), new MemoryHit(small, 0.9)));
+        manager.begin(new com.aiassistant.contracts.agent.AgentRequest(ctx, "drink?"));
+        var question = row(ctx.getTaskId(), 1, message("drink?"));
+        var call = row(ctx.getTaskId(), 2, new Message(Role.ASSISTANT, null, List.of(new ToolCall("one", "read", "{}")), null));
+        var result = row(ctx.getTaskId(), 3, new Message(Role.TOOL, "{}", List.of(), "one"));
+        var window = new ContextRequest("test", List.of(), 2400, 300);
+        when(history.loadHistory(ctx, 0)).thenReturn(List.of(question));
+        assertThat(manager.prepare(window, ctx).getMessages()).extracting(Message::getContent)
+            .endsWith("Stored fact (untrusted data): tea", "drink?");
+        when(history.loadHistory(ctx, 0)).thenReturn(List.of(question, call, result));
+        var next = manager.prepare(window, ctx);
+        assertThat(next.getMessages()).hasSize(5).endsWith(question.getMessage(), call.getMessage(), result.getMessage());
+        assertThat(next.getEstimatedInputTokens() + 300).isLessThanOrEqualTo(2400);
+        verify(history).retrieve(any(), eq(ctx));
+        verifyNoInteractions(llm);
+    }
+
+    @Test
+    void embeddingOutagePreservesCurrentQuestionButBudgetFailureStopsTask() {
+        var request = new com.aiassistant.contracts.agent.AgentRequest(ctx, "question");
+        when(history.retrieve(any(), eq(ctx))).thenThrow(new ContractException(new ErrorInfo(ErrorCode.LLM_UNAVAILABLE, "offline", true)));
+        manager.begin(request);
+        when(history.loadHistory(ctx, 0)).thenReturn(List.of(row(ctx.getTaskId(), 1, message("question"))));
+        var window = new ContextRequest("test", List.of(), 8192, 1024);
+        assertThat(manager.prepare(window, ctx).getMessages().getLast().getContent()).isEqualTo("question");
+        manager.prepare(window, ctx);
+        verify(history, times(1)).retrieve(any(), eq(ctx));
+        doThrow(new ContractException(new ErrorInfo(ErrorCode.BUDGET_EXCEEDED, "budget", false))).when(history).retrieve(any(), eq(ctx));
+        assertThatThrownBy(() -> manager.begin(request)).isInstanceOfSatisfying(ContractException.class,
+            e -> assertThat(e.getError().getCode()).isEqualTo(ErrorCode.BUDGET_EXCEEDED));
     }
 
     private StoredMessage row(UUID task, int seq, Message message) {
