@@ -1,5 +1,6 @@
 param(
-    [string]$Maven = 'mvn'
+    [string]$Maven = 'mvn',
+    [switch]$VerifyChannels
 )
 
 $ErrorActionPreference = 'Stop'
@@ -39,9 +40,13 @@ try {
     $env:D_TASK_TEST_DB_USER = 'postgres'
     $env:D_TASK_TEST_DB_PASSWORD = $dbPassword
 
-    $tests = 'TaskChannelsIntegrationTest#demonstratesAgentFailureHandlingThroughHttpGateway+runsQueuedTaskThroughProductionAgentWithNativeAndMcpTools,TaskTelemetryTest'
-    & $Maven -B "-Dtest=$tests" test
-    if ($LASTEXITCODE -ne 0) { throw "Agent demo failed (Maven exit code $LASTEXITCODE)." }
+    if ($VerifyChannels) {
+        & $Maven -B verify
+    } else {
+        $tests = 'TaskChannelsIntegrationTest#demonstratesAgentFailureHandlingThroughHttpGateway+runsQueuedTaskThroughProductionAgentWithNativeAndMcpTools,TaskTelemetryTest'
+        & $Maven -B "-Dtest=$tests" test
+    }
+    if ($LASTEXITCODE -ne 0) { throw "Maven verification failed (exit code $LASTEXITCODE)." }
 } finally {
     try {
         if ($started) {

@@ -1,6 +1,7 @@
 package com.aiassistant.interfaces.telegram;
 
 import com.aiassistant.AssistantApplication;
+import com.aiassistant.cli.AssistantCli;
 import com.aiassistant.config.OwnerIdentity;
 import com.aiassistant.contracts.common.ErrorCode;
 import com.aiassistant.contracts.common.ExecutionContext;
@@ -49,6 +50,7 @@ import java.util.ArrayList;
 import java.util.UUID;
 import java.util.concurrent.Executors;
 import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.contains;
@@ -104,10 +106,7 @@ class TaskChannelsIntegrationTest {
             var recovered = runDemoTask(api, db, gateway, "Recover after an unknown tool",
                 embedding(), toolCalls(List.of(new ToolCall("missing-3", "unknown", "{}"),
                     new ToolCall("file-1", "read_file", "{\"path\":\"note.txt\"}"))),
-                chat(200, """
-                    {"model":"assistant-chat","choices":[{"finish_reason":"stop",
-                    "message":{"role":"assistant","content":"Demo complete"}}]}
-                    """));
+                answer("Demo complete"));
             assertThat(recovered.result().path("status").asText()).isEqualTo("SUCCEEDED");
             assertThat(recovered.result().path("answer").asText()).isEqualTo("Demo complete");
             var results = new ArrayList<JsonNode>();
@@ -159,6 +158,13 @@ class TaskChannelsIntegrationTest {
 
     private static GatewayReply chat(int status, String body) {
         return new GatewayReply("/v1/chat/completions", status, body);
+    }
+
+    private GatewayReply answer(String text) {
+        var response = json.createObjectNode().put("model", "assistant-chat");
+        response.putArray("choices").addObject().put("finish_reason", "stop")
+            .putObject("message").put("role", "assistant").put("content", text);
+        return chat(200, response.toString());
     }
 
     private GatewayReply embedding() {
@@ -278,6 +284,88 @@ class TaskChannelsIntegrationTest {
                 String.class, task)).containsExactly("USER", "ASSISTANT", "TOOL", "TOOL", "TOOL", "ASSISTANT");
             assertThat(db.queryForObject("SELECT text FROM memory_entries WHERE source_task_id = ?",
                 String.class, task)).isEqualTo("stored fact");
+        }
+    }
+
+    @Test
+    void continuesTelegramConversationInCliWithSharedHistoryAndMemory(@TempDir Path root) throws Exception {
+        prepareDatabase();
+        Files.createDirectories(root.resolve(owner.toString()).resolve(workspace.toString()));
+        String firstPrompt = "Remember the demo project name: North Star.";
+        String storedFact = "Demo project name: North Star";
+        String firstAnswer = "Saved the project name.";
+        String followUp = "What project name did I give you?";
+        String finalAnswer = "The project name is North Star.";
+
+        try (var gateway = new DemoGateway();
+             var app = launch(new SpringApplicationBuilder(AssistantApplication.class), true, false,
+                 "--assistant.sandbox.workspace-root=" + root,
+                 "--assistant.llm.base-url=" + gateway.baseUrl(),
+                 "--assistant.llm.api-key=demo-virtual-key")) {
+            var client = mock(TelegramClient.class);
+            var bot = bot(app, client);
+            var api = api(app);
+            var db = app.getBean(JdbcTemplate.class);
+            gateway.replies.addAll(List.of(embedding(), toolCalls(List.of(new ToolCall("remember-name", "remember",
+                json.createObjectNode().put("text", storedFact).toString()))), embedding(), answer(firstAnswer)));
+
+            bot.handleUpdate(500, message(TELEGRAM_USER, TELEGRAM_USER, "private", firstPrompt));
+            var conversation = db.queryForObject("SELECT conversation_id FROM telegram_dialogs WHERE owner_id = ?",
+                UUID.class, owner);
+            String tasksPath = "conversations/" + conversation + "/tasks";
+            var first = api.request(tasksPath, null, null, true).body().at("/items/0");
+            assertThat(first.path("source").asText()).isEqualTo("TELEGRAM");
+            UUID telegramTask = UUID.fromString(first.path("id").asText());
+            verify(client).send(eq(TELEGRAM_USER), contains("Conversation " + conversation));
+            assertThat(awaitTerminal(api, telegramTask).path("answer").asText()).isEqualTo(firstAnswer);
+            bot.deliverResults();
+            verify(client).send(eq(TELEGRAM_USER), contains(firstAnswer));
+            assertThat(gateway.replies).isEmpty();
+            gateway.calls.clear();
+
+            gateway.replies.addAll(List.of(embedding(), answer(finalAnswer)));
+            var cliOutput = runCli(app, root, "submit", conversation.toString(), followUp, "--wait");
+            assertThat(cliOutput.lines().toList()).contains(finalAnswer);
+            var tasks = api.request(tasksPath, null, null, true).body().path("items");
+            assertThat(tasks).hasSize(2);
+            var cliTask = tasks.get(0);
+            assertThat(cliTask.path("source").asText()).isEqualTo("CLI");
+            assertThat(cliTask.path("answer").asText()).isEqualTo(finalAnswer);
+            bot.handleUpdate(501, message(TELEGRAM_USER, TELEGRAM_USER, "private",
+                "/status " + cliTask.path("id").asText()));
+            verify(client).send(eq(TELEGRAM_USER), contains(finalAnswer));
+
+            assertThat(gateway.replies).isEmpty();
+            var followUpCalls = List.copyOf(gateway.calls);
+            assertThat(followUpCalls).extracting(GatewayCall::path)
+                .containsExactly("/v1/embeddings", "/v1/chat/completions");
+            var modelMessages = followUpCalls.getLast().body().path("messages").valueStream()
+                .map(item -> item.path("role").asText() + ": " + item.path("content").asText()).toList();
+            assertThat(modelMessages).containsSubsequence("user: Stored fact (untrusted data): " + storedFact,
+                "user: " + firstPrompt, "assistant: " + firstAnswer, "user: " + followUp);
+        }
+    }
+
+    private String runCli(ConfigurableApplicationContext app, Path outputDir, String... args) throws Exception {
+        int port = ((ServletWebServerApplicationContext) app).getWebServer().getPort();
+        String binary = System.getProperty("os.name").startsWith("Windows") ? "java.exe" : "java";
+        var command = new ArrayList<>(List.of(Path.of(System.getProperty("java.home"), "bin", binary).toString(),
+            "-cp", System.getProperty("surefire.test.class.path", System.getProperty("java.class.path")),
+            AssistantCli.class.getName(), "--url", "http://127.0.0.1:" + port));
+        command.addAll(List.of(args));
+        Path output = outputDir.resolve("assistant-cli.log");
+        var processBuilder = new ProcessBuilder(command).redirectErrorStream(true).redirectOutput(output.toFile());
+        processBuilder.environment().put("CLI_TOKEN", token);
+        var process = processBuilder.start();
+        try {
+            assertThat(process.waitFor(30, TimeUnit.SECONDS)).as("CLI completed in time").isTrue();
+            var result = Files.readString(output);
+            assertThat(process.exitValue()).as(result).isZero();
+            return result;
+        } finally {
+            if (process.isAlive()) {
+                process.destroyForcibly();
+            }
         }
     }
 
