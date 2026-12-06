@@ -14,13 +14,35 @@ services:
       interval: 5s
       timeout: 3s
       retries: 20
+  litellm-db:
+    profiles: [llm]
+    image: postgres:17
+    environment:
+      POSTGRES_DB: litellm
+      POSTGRES_USER: litellm
+      POSTGRES_PASSWORD: ${LITELLM_DB_PASSWORD:-}
+    volumes:
+      - litellm-db:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U litellm -d litellm"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
   litellm:
     profiles: [llm]
-    image: ghcr.io/berriai/litellm:main-stable
+    # LiteLLM 1.112.1
+    image: ghcr.io/berriai/litellm@sha256:2a7674629d3fe9307c7906a2d72488de6a875e27228fbe0332756753ec4d24b2
     command: ["--config", "/app/config.yaml", "--port", "4000"]
     environment:
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
       LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY:-}
+      DATABASE_URL: postgresql://litellm:${LITELLM_DB_PASSWORD:-}@litellm-db:5432/litellm
+      LITELLM_OTEL_V2: ${LITELLM_OTEL_V2:-false}
+      OTEL_EXPORTER: otlp_http
+      OTEL_ENDPOINT: ${LITELLM_OTEL_ENDPOINT:-http://jaeger:4318}
+    depends_on:
+      litellm-db:
+        condition: service_healthy
     volumes:
       - ./infra/litellm/config.yaml:/app/config.yaml:ro
     ports:
@@ -34,12 +56,17 @@ services:
       DB_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD in .env}
       SERVER_ADDRESS: 0.0.0.0
       LLM_BASE_URL: http://litellm:4000
-      LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY:-}
+      CONTEXT_WINDOW_TOKENS: ${CONTEXT_WINDOW_TOKENS:-16384}
+      OTEL_TRACES_ENDPOINT: ${OTEL_TRACES_ENDPOINT:-}
+      LITELLM_API_KEY: ${LITELLM_API_KEY:-}
+      CHAT_MODEL: ${CHAT_MODEL:-assistant-chat}
+      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-assistant-embedding}
       SPRING_PROFILES_ACTIVE: ${SPRING_PROFILES_ACTIVE:-}
       OWNER_ID: ${OWNER_ID:-}
       WORKSPACE_ID: ${WORKSPACE_ID:-}
       CLI_TOKEN: ${CLI_TOKEN:-}
       TASK_WORKER_ENABLED: ${TASK_WORKER_ENABLED:-false}
+      WORKSPACE_ROOT: /workspace
       TELEGRAM_ENABLED: ${TELEGRAM_ENABLED:-false}
       TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
       TELEGRAM_USER_ID: ${TELEGRAM_USER_ID:-}
@@ -51,8 +78,17 @@ services:
       EXTERNAL_CALENDAR_REGION: ${EXTERNAL_CALENDAR_REGION:-england-and-wales}
     ports:
       - "127.0.0.1:8080:8080"
+    volumes:
+      - "${WORKSPACE_ROOT:-./workspace}:/workspace"
     depends_on:
       postgres:
         condition: service_healthy
+  jaeger:
+    profiles: [observability]
+    image: jaegertracing/jaeger:2.11.0
+    ports:
+      - "127.0.0.1:16686:16686"
+      - "127.0.0.1:4318:4318"
 volumes:
   assistant-db:
+  litellm-db:

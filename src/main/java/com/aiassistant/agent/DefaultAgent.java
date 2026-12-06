@@ -23,14 +23,12 @@ import com.aiassistant.contracts.tool.ToolResult;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.springframework.beans.factory.annotation.Value;
-import org.springframework.context.annotation.Lazy;
 import org.springframework.stereotype.Component;
 
 import java.time.Instant;
 import java.util.List;
 
 @Component
-@Lazy
 public class DefaultAgent implements Agent {
     private final LlmClient llm;
     private final ContextManager contextManager;

@@ -17,6 +17,10 @@ spring:
 server:
   address: ${SERVER_ADDRESS:127.0.0.1}
   port: ${SERVER_PORT:8080}
+logging:
+  structured:
+    format:
+      console: ecs
 management:
   endpoints:
     web:
@@ -26,13 +30,15 @@ management:
     health:
       show-details: never
 assistant:
+  telemetry:
+    traces-endpoint: ${OTEL_TRACES_ENDPOINT:}
   llm:
     base-url: ${LLM_BASE_URL:http://127.0.0.1:4000}
-    api-key: ${LITELLM_MASTER_KEY:}
+    api-key: ${LITELLM_API_KEY:}
     chat-model: ${CHAT_MODEL:assistant-chat}
     embedding-model: ${EMBEDDING_MODEL:assistant-embedding}
     embedding-dimensions: ${EMBEDDING_DIMENSIONS:1536}
-    window-tokens: ${CONTEXT_WINDOW_TOKENS:8192}
+    window-tokens: ${CONTEXT_WINDOW_TOKENS:16384}
     reserved-output-tokens: 1024
     max-iterations: 20
   task:

@@ -139,6 +139,32 @@ class LiteLlmClientTest {
     }
 
     @Test
+    void mapsLiteLlmBudgetRejectionOnChat() {
+        reply("/v1/chat/completions", 422, """
+            {"error":{"type":"budget_exceeded","message":"sensitive upstream detail","code":"422"}}
+            """);
+
+        var error = assertThrows(ContractException.class,
+            () -> client.chat(textRequest(), context(Instant.now().plusSeconds(5))));
+        assertEquals(ErrorCode.BUDGET_EXCEEDED, error.getError().getCode());
+        assertFalse(error.getError().isRetryable());
+        assertFalse(error.getMessage().contains("sensitive upstream detail"));
+    }
+
+    @Test
+    void mapsProviderCreditExhaustionOnEmbeddings() {
+        reply("/v1/embeddings", 429, """
+            {"error":{"type":"throttling_error","provider_specific_fields":{"code":"credit_balance_exhausted"}}}
+            """);
+
+        var request = new EmbeddingRequest("assistant-embedding", List.of("text"));
+        var error = assertThrows(ContractException.class,
+            () -> client.embed(request, context(Instant.now().plusSeconds(5))));
+        assertEquals(ErrorCode.BUDGET_EXCEEDED, error.getError().getCode());
+        assertFalse(error.getError().isRetryable());
+    }
+
+    @Test
     void refusesToSendAfterDeadline() {
         var error = assertThrows(ContractException.class,
                 () -> client.chat(textRequest(), context(Instant.EPOCH)));

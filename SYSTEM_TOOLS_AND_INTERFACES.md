@@ -2,7 +2,7 @@
 
 Запуск backend описан в [README.md](README.md).
 
-При запуске Java из IDE передайте `LLM_BASE_URL=http://127.0.0.1:4000` и `LITELLM_MASTER_KEY` через окружение запуска. Spring Boot сам `.env` не загружает. Ключ провайдера используется в контейнере прокси.
+При запуске Java из IDE передать `LLM_BASE_URL=http://127.0.0.1:4000` и `LITELLM_API_KEY` через окружение запуска. Spring Boot сам `.env` не загружает.
 
 ## Песочница Docker (B01, B04–B07)
 
@@ -83,7 +83,74 @@ try { mvn -B -Dtest=WindowsSandboxSmokeTest test } finally { Remove-Item Env:RUN
 
 Задайте в локальном `.env` постоянные UUID `OWNER_ID` и `WORKSPACE_ID` и случайный `CLI_TOKEN` длиной от 32 символов. Backend создаст записи владельца и workspace в PostgreSQL. Храните эти UUID между запусками, чтобы пользоваться прежними диалогами. REST определяет владельца по bearer-токену, а Telegram — по настроенному `TELEGRAM_USER_ID` в разрешённом личном чате. Оба канала используют один `TaskService` и те же идентификаторы диалогов.
 
-Для демонстрации очереди через Docker Compose задайте в `.env` `SPRING_PROFILES_ACTIVE=task-demo` и `TASK_WORKER_ENABLED=true`, затем запустите backend по инструкции в [README.md](README.md). Демо-агент возвращает текст с префиксом `Demo:`. При обычном запуске worker выключен. Подключение рабочего агента, общей истории и памяти к обработке задач входит в D05.
+При обычном запуске worker выключен. Для запуска рабочего агента выставить `TASK_WORKER_ENABLED=true`, оставить `SPRING_PROFILES_ACTIVE` пустым и настроить ключ шлюза по инструкции ниже. Перед запуском создать каталог `WORKSPACE_ROOT/<OWNER_ID>/<WORKSPACE_ID>` с правами доступа для backend. Compose подключает `WORKSPACE_ROOT` (по умолчанию `./workspace`) в контейнер по пути `/workspace`. Запустить LiteLLM и backend одной командой `docker compose --profile llm --profile backend up -d --build`.
+
+Для демонстрации очереди без запроса к модели выставить `SPRING_PROFILES_ACTIVE=task-demo` и `TASK_WORKER_ENABLED=true`, затем запустить backend по инструкции в [README.md](README.md). Демо-агент возвращает текст с префиксом `Demo:`.
+
+Если в локальном `.env` осталось `CONTEXT_WINDOW_TOKENS=8192`, для стандартной модели проекта установить `16384`. Контекст учитывает схемы всех зарегистрированных инструментов даже при первом запросе.
+
+### Ключ и бюджет LiteLLM (A06)
+
+1. В `.env` задать `LITELLM_MASTER_KEY` для управления шлюзом, `OPENAI_API_KEY` для запросов провайдеру и `LITELLM_DB_PASSWORD` для отдельной базы учёта. Для пароля базы подойдёт случайная строка из шестнадцатеричных символов. Сохранить этот пароль и master key между запусками.
+2. Запустить `docker compose --profile llm up -d litellm` и дождаться доступности шлюза на порту 4000.
+3. Создать виртуальный ключ для backend. В примере лимит составляет 1 доллар США на 30 дней. Он общий для чата, сжатия контекста и embeddings.
+
+   ```powershell
+   $token = Read-Host 'LiteLLM master key' -AsSecureString
+   $headers = @{ Authorization = 'Bearer ' + [System.Net.NetworkCredential]::new('', $token).Password }
+   $body = @{
+       key_alias = 'assistant-backend'
+       models = @('assistant-chat', 'assistant-embedding')
+       max_budget = 1
+       budget_duration = '30d'
+   } | ConvertTo-Json
+   $issued = Invoke-RestMethod -Uri 'http://127.0.0.1:4000/key/generate' -Method Post `
+       -Headers $headers -ContentType 'application/json' -Body $body -ErrorAction Stop
+   $issued.key
+   ```
+
+4. Сохранить выданный ключ в `LITELLM_API_KEY` в локальном `.env`. Применить настройки командой `docker compose --profile backend up -d backend`.
+
+LiteLLM выбирает модели по алиасам из [конфигурации шлюза](infra/litellm/config.yaml). После запросов токены и стоимость в долларах доступны администратору в журнале расходов LiteLLM. Учёт сохраняется в отдельном томе PostgreSQL. При исчерпании бюджета задача завершается с `BUDGET_EXCEEDED`. Кредиты провайдера оплачиваются отдельно. [Бюджеты LiteLLM](https://docs.litellm.ai/docs/proxy/key_budgets) · [Журнал расходов](https://docs.litellm.ai/docs/proxy/logging)
+
+### Трассировка и расходы (A07)
+
+Для просмотра трасс в Docker Compose добавить в локальный `.env`:
+
+```dotenv
+LITELLM_OTEL_V2=true
+OTEL_TRACES_ENDPOINT=http://jaeger:4318/v1/traces
+```
+
+```powershell
+docker compose --profile observability --profile llm --profile backend up -d --build
+```
+
+Для backend, запущенного из IDE, адрес приёмника — `http://127.0.0.1:4318/v1/traces`. Трассы Jaeger хранятся в памяти. Журнал расходов LiteLLM сохраняется в PostgreSQL.
+
+1. Выполнить задачу и найти её ID в JSON-логах backend через `docker compose logs backend | Select-String '<ID задачи>'`. Событие `task.execute` содержит `trace_id`. Вызовы модели и инструментов используют тот же ID.
+2. Открыть трассу по адресу `http://127.0.0.1:16686/trace/<trace_id>`. В событиях `llm.chat` и `llm.embed` видны токены и стоимость в поле `cost_usd`, когда шлюз возвращает эти данные. В `tool.execute` видны имя зарегистрированного инструмента, ID исполнения, результат и длительность.
+3. Открыть [LiteLLM Admin UI](http://127.0.0.1:4000/ui) с учётными данными администратора и перейти в **Usage** для сводки расходов. `litellm_call_id` в логах backend позволяет сопоставить вызов с идентификатором в журнале LiteLLM.
+
+В телеметрию backend попадают идентификаторы, числовые показатели и коды ошибок. Тексты запросов, аргументы инструментов и ключи в эти события не записываются. Запись содержимого на стороне LiteLLM отключена. [OpenTelemetry в LiteLLM](https://docs.litellm.ai/docs/observability/opentelemetry_v2)
+
+### Демонстрация и проверка отказов (A08)
+
+Для воспроизведения нужны Docker, JDK 21 и Maven. Скрипт запускает отдельный PostgreSQL на случайном локальном порту и останавливает его после тестов. Сквозная проверка использует локальную HTTP-заглушку шлюза с заданными ответами, поэтому ключи из `.env` и API-кредиты не нужны.
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\scripts\demo-agent.ps1
+```
+
+| Сценарий | Ожидаемый результат |
+|---|---|
+| Шлюз отвечает `503` | `FAILED` с `LLM_UNAVAILABLE` |
+| Шлюз отвечает `429` | `FAILED` с `RATE_LIMITED` |
+| Бюджет исчерпан при чате или embeddings | `FAILED` с `BUDGET_EXCEEDED` |
+| На последней разрешённой итерации модель снова запрашивает инструмент | `FAILED` с `ITERATION_LIMIT` |
+| Модель вызывает неизвестный инструмент и чтение файла | Оба результата возвращены модели с исходными ID. Ошибка `UNKNOWN_TOOL` не мешает завершить задачу со статусом `SUCCEEDED` |
+
+Демо также проверяет вызов MCP, запись факта в память и экспорт телеметрии. Ожидаемый итог — три пройденных теста. Для показа расходов в рабочем LiteLLM можно повторить успешный сценарий с запросом прочитать существующий файл из workspace и посмотреть трассу и **Usage** по инструкции A07.
 
 ### CLI
 

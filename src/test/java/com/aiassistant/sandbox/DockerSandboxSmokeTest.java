@@ -220,7 +220,8 @@ class DockerSandboxSmokeTest {
         app.getEnvironment().getPropertySources().addFirst(new MapPropertySource("workspace-test", Map.of(
             "assistant.sandbox.workspace-root", root.toString(), "assistant.sandbox.enabled", sandboxEnabled)));
         app.registerBean(ObjectMapper.class, () -> new ObjectMapper());
-        app.register(DefaultToolRegistry.class, DefaultToolExecutor.class);
+        app.register(DefaultToolRegistry.class, DefaultToolExecutor.class,
+            com.aiassistant.observability.TaskTelemetry.class);
         app.scan("com.aiassistant.sandbox", "com.aiassistant.tools.filesystem");
         app.refresh();
         return app;

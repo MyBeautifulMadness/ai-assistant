@@ -7,6 +7,8 @@ import com.aiassistant.contracts.common.ErrorCode;
 import com.aiassistant.contracts.common.ErrorInfo;
 import com.aiassistant.contracts.task.ClaimedTask;
 import com.aiassistant.contracts.task.TaskService;
+import com.aiassistant.observability.TaskTelemetry;
+import io.opentelemetry.api.trace.SpanKind;
 import jakarta.annotation.PreDestroy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -29,13 +31,15 @@ class TaskWorker {
     private final DataSource dataSource;
     private final TaskService tasks;
     private final Agent agent;
+    private final TaskTelemetry telemetry;
     private final Thread worker = Thread.ofVirtual().name("task-worker").unstarted(this::run);
     private volatile boolean stopping;
 
-    TaskWorker(DataSource dataSource, TaskService tasks, Agent agent) {
+    TaskWorker(DataSource dataSource, TaskService tasks, Agent agent, TaskTelemetry telemetry) {
         this.dataSource = dataSource;
         this.tasks = tasks;
         this.agent = agent;
+        this.telemetry = telemetry;
     }
 
     @EventListener(ApplicationReadyEvent.class)
@@ -103,7 +107,9 @@ class TaskWorker {
     private void execute(ClaimedTask claimed) {
         var context = claimed.getRequest().getContext();
         try (var task = MDC.putCloseable("taskId", context.getTaskId().toString());
-                var trace = MDC.putCloseable("traceId", context.getTraceId())) {
+                var trace = MDC.putCloseable("traceId", context.getTraceId());
+                var operation = telemetry.start("task.execute", SpanKind.INTERNAL, context)) {
+            operation.field("task_source", claimed.getSource().name());
             AgentResult result = null;
             ErrorInfo error = null;
             try {
@@ -127,8 +133,11 @@ class TaskWorker {
                 }
                 if (error == null) {
                     tasks.succeed(context.getTaskId(), result);
+                    operation.field("chat_iterations", result.getIterations());
+                    operation.success();
                 } else {
                     tasks.fail(context.getTaskId(), error);
+                    operation.failure(error.getCode());
                 }
             } finally {
                 if (interrupted) {

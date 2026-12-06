@@ -4,36 +4,51 @@ import com.aiassistant.AssistantApplication;
 import com.aiassistant.config.OwnerIdentity;
 import com.aiassistant.contracts.common.ErrorCode;
 import com.aiassistant.contracts.common.ExecutionContext;
+import com.aiassistant.contracts.llm.ChatRequest;
+import com.aiassistant.contracts.llm.ChatResponse;
+import com.aiassistant.contracts.llm.EmbeddingResponse;
+import com.aiassistant.contracts.llm.FinishReason;
+import com.aiassistant.contracts.llm.LlmClient;
 import com.aiassistant.contracts.llm.ToolCall;
 import com.aiassistant.contracts.llm.Message;
 import com.aiassistant.contracts.llm.Role;
 import com.aiassistant.memory.JdbcMessageHistory;
+import com.aiassistant.mcp.DemoMcpServer;
 import java.util.List;
 import com.aiassistant.contracts.memory.ConversationService;
 import com.aiassistant.contracts.task.TaskService;
 import com.aiassistant.contracts.tool.ToolExecutor;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
+import org.junit.jupiter.api.io.TempDir;
+import org.mockito.ArgumentCaptor;
 import org.springframework.boot.builder.SpringApplicationBuilder;
 import org.springframework.boot.web.servlet.context.ServletWebServerApplicationContext;
 import org.springframework.context.ConfigurableApplicationContext;
 import org.springframework.context.support.GenericApplicationContext;
 import org.springframework.jdbc.core.JdbcTemplate;
 
+import java.net.InetSocketAddress;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.sql.DriverManager;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
+import java.util.ArrayList;
 import java.util.UUID;
 import java.util.concurrent.Executors;
+import java.util.concurrent.LinkedBlockingQueue;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.contains;
@@ -49,6 +64,222 @@ class TaskChannelsIntegrationTest {
     private final String schema = "task_test_" + UUID.randomUUID().toString().replace("-", "");
     private final HttpClient http = HttpClient.newHttpClient();
     private final ObjectMapper json = new ObjectMapper();
+
+    @Test
+    void demonstratesAgentFailureHandlingThroughHttpGateway(@TempDir Path root) throws Exception {
+        prepareDatabase();
+        Path directory = Files.createDirectories(root.resolve(owner.toString()).resolve(workspace.toString()));
+        Files.writeString(directory.resolve("note.txt"), "demo workspace note");
+
+        try (var gateway = new DemoGateway();
+             var started = launch(new SpringApplicationBuilder(AssistantApplication.class), true, false,
+                "--assistant.sandbox.workspace-root=" + root,
+                "--assistant.llm.base-url=" + gateway.baseUrl(),
+                "--assistant.llm.api-key=demo-virtual-key",
+                "--assistant.llm.max-iterations=2")) {
+            Api api = api(started);
+            JdbcTemplate db = started.getBean(JdbcTemplate.class);
+
+            var unavailable = runDemoTask(api, db, gateway, "Gateway unavailable",
+                embedding(), chat(503, "{\"error\":{\"message\":\"private-upstream-detail\"}}"));
+            assertFailure(unavailable.result(), ErrorCode.LLM_UNAVAILABLE, true);
+
+            var limited = runDemoTask(api, db, gateway, "Gateway rate limit",
+                embedding(), chat(429, "{\"error\":{\"type\":\"throttling_error\"}}"));
+            assertFailure(limited.result(), ErrorCode.RATE_LIMITED, true);
+
+            var budget = runDemoTask(api, db, gateway, "Chat budget exhausted",
+                embedding(), chat(422, "{\"error\":{\"type\":\"budget_exceeded\",\"message\":\"private-upstream-detail\"}}"));
+            assertFailure(budget.result(), ErrorCode.BUDGET_EXCEEDED, false);
+
+            var embeddingBudget = runDemoTask(api, db, gateway, "Embedding budget exhausted",
+                new GatewayReply("/v1/embeddings", 422, "{\"error\":{\"type\":\"budget_exceeded\"}}"));
+            assertFailure(embeddingBudget.result(), ErrorCode.BUDGET_EXCEEDED, false);
+
+            var iterations = runDemoTask(api, db, gateway, "Iteration limit",
+                embedding(), toolCalls(List.of(new ToolCall("missing-1", "unknown", "{}"))),
+                toolCalls(List.of(new ToolCall("missing-2", "unknown", "{}"))));
+            assertFailure(iterations.result(), ErrorCode.ITERATION_LIMIT, false);
+
+            var recovered = runDemoTask(api, db, gateway, "Recover after an unknown tool",
+                embedding(), toolCalls(List.of(new ToolCall("missing-3", "unknown", "{}"),
+                    new ToolCall("file-1", "read_file", "{\"path\":\"note.txt\"}"))),
+                chat(200, """
+                    {"model":"assistant-chat","choices":[{"finish_reason":"stop",
+                    "message":{"role":"assistant","content":"Demo complete"}}]}
+                    """));
+            assertThat(recovered.result().path("status").asText()).isEqualTo("SUCCEEDED");
+            assertThat(recovered.result().path("answer").asText()).isEqualTo("Demo complete");
+            var results = new ArrayList<JsonNode>();
+            recovered.calls().getLast().body().path("messages").forEach(message -> {
+                if ("tool".equals(message.path("role").asText())) {
+                    results.add(message);
+                }
+            });
+            assertThat(results).extracting(message -> message.path("tool_call_id").asText())
+                .containsExactly("missing-3", "file-1");
+            assertThat(json.readTree(results.get(0).path("content").asText()).at("/error/code").asText())
+                .isEqualTo("UNKNOWN_TOOL");
+            assertThat(json.readTree(results.get(1).path("content").asText()).path("data").toString())
+                .contains("demo workspace note");
+        }
+    }
+
+    private DemoTask runDemoTask(Api api, JdbcTemplate db, DemoGateway gateway, String text,
+            GatewayReply... replies) throws Exception {
+        gateway.replies.addAll(List.of(replies));
+        var conversation = api.request("conversations", "{\"title\":\"A08 demo\"}", null, true);
+        assertThat(conversation.status()).isEqualTo(201);
+        String path = "conversations/" + conversation.body().path("id").asText() + "/tasks";
+        var submission = api.request(path, json.createObjectNode().put("text", text).toString(),
+            UUID.randomUUID(), true);
+        assertThat(submission.status()).isEqualTo(202);
+        UUID task = UUID.fromString(submission.body().path("id").asText());
+        var result = awaitTerminal(api, task);
+
+        String traceId = db.queryForObject("SELECT trace_id FROM tasks WHERE id = ?", String.class, task);
+        var calls = new ArrayList<GatewayCall>();
+        gateway.calls.drainTo(calls);
+        assertThat(gateway.replies).isEmpty();
+        assertThat(calls).extracting(GatewayCall::path)
+            .containsExactly(java.util.Arrays.stream(replies).map(GatewayReply::path).toArray(String[]::new));
+        assertThat(calls).allSatisfy(call -> {
+            assertThat(call.traceparent()).matches("00-" + traceId + "-[0-9a-f]{16}-01");
+            assertThat(call.authorization()).isEqualTo("Bearer demo-virtual-key");
+        });
+        return new DemoTask(result, calls);
+    }
+
+    private static void assertFailure(JsonNode result, ErrorCode code, boolean retryable) {
+        assertThat(result.path("status").asText()).isEqualTo("FAILED");
+        assertThat(result.at("/error/code").asText()).isEqualTo(code.name());
+        assertThat(result.at("/error/retryable").asBoolean()).isEqualTo(retryable);
+        assertThat(result.toString()).doesNotContain("private-upstream-detail");
+    }
+
+    private static GatewayReply chat(int status, String body) {
+        return new GatewayReply("/v1/chat/completions", status, body);
+    }
+
+    private GatewayReply embedding() {
+        var response = json.createObjectNode().put("model", "assistant-embedding");
+        var vector = response.putArray("data").addObject().put("index", 0).putArray("embedding");
+        for (int i = 0; i < 1536; i++) {
+            vector.add(1.0);
+        }
+        return new GatewayReply("/v1/embeddings", 200, response.toString());
+    }
+
+    private GatewayReply toolCalls(List<ToolCall> calls) {
+        var response = json.createObjectNode().put("model", "assistant-chat");
+        var choice = response.putArray("choices").addObject().put("finish_reason", "tool_calls");
+        var requested = choice.putObject("message").put("role", "assistant").putArray("tool_calls");
+        for (ToolCall call : calls) {
+            requested.addObject().put("id", call.getId()).put("type", "function").putObject("function")
+                .put("name", call.getName()).put("arguments", call.getArguments());
+        }
+        return chat(200, response.toString());
+    }
+
+    private record DemoTask(JsonNode result, List<GatewayCall> calls) {}
+    private record GatewayReply(String path, int status, String body) {}
+    private record GatewayCall(String path, String traceparent, String authorization, JsonNode body) {}
+
+    private final class DemoGateway implements AutoCloseable {
+        private final HttpServer server;
+        private final LinkedBlockingQueue<GatewayReply> replies = new LinkedBlockingQueue<>();
+        private final LinkedBlockingQueue<GatewayCall> calls = new LinkedBlockingQueue<>();
+
+        DemoGateway() throws java.io.IOException {
+            server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+            server.createContext("/", exchange -> {
+                try (exchange) {
+                    String path = exchange.getRequestURI().getPath();
+                    var headers = exchange.getRequestHeaders();
+                    var request = json.readTree(exchange.getRequestBody());
+                    calls.add(new GatewayCall(path, headers.getFirst("traceparent"),
+                        headers.getFirst("Authorization"), request));
+                    var reply = replies.poll();
+                    if (reply == null || !reply.path().equals(path)) {
+                        exchange.sendResponseHeaders(500, -1);
+                        return;
+                    }
+                    byte[] content = reply.body().getBytes(StandardCharsets.UTF_8);
+                    exchange.getResponseHeaders().set("Content-Type", "application/json");
+                    exchange.sendResponseHeaders(reply.status(), content.length);
+                    exchange.getResponseBody().write(content);
+                }
+            });
+            server.start();
+        }
+
+        String baseUrl() {
+            return "http://127.0.0.1:" + server.getAddress().getPort();
+        }
+
+        @Override
+        public void close() {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void runsQueuedTaskThroughProductionAgentWithNativeAndMcpTools(@TempDir Path root) throws Exception {
+        prepareDatabase();
+        Path directory = Files.createDirectories(root.resolve(owner.toString()).resolve(workspace.toString()));
+        Files.writeString(directory.resolve("note.txt"), "workspace note");
+        var llm = mock(LlmClient.class);
+        when(llm.embed(any(), any())).thenReturn(new EmbeddingResponse("assistant-embedding",
+            List.of(java.util.Collections.nCopies(1536, 1.0)), null));
+        var calls = List.of(
+            new ToolCall("file-1", "read_file", "{\"path\":\"note.txt\"}"),
+            new ToolCall("mcp-1", "mcp_local_echo", "{\"text\":\"mcp echo\"}"),
+            new ToolCall("memory-1", "remember", "{\"text\":\"stored fact\"}"));
+        when(llm.chat(any(), any())).thenReturn(
+            new ChatResponse(new Message(Role.ASSISTANT, null, calls, null),
+                FinishReason.TOOL_CALLS, null, "assistant-chat"),
+            new ChatResponse(new Message(Role.ASSISTANT, "Task complete", List.of(), null),
+                FinishReason.STOP, null, "assistant-chat"));
+
+        String binary = System.getProperty("os.name").startsWith("Windows") ? "java.exe" : "java";
+        String classpath = System.getProperty("surefire.test.class.path", System.getProperty("java.class.path"));
+        var app = new SpringApplicationBuilder(AssistantApplication.class);
+        app.initializers(context -> ((GenericApplicationContext) context).registerBean(
+            "scriptedLlmClient", LlmClient.class, () -> llm, bean -> bean.setPrimary(true)));
+        try (var started = launch(app, true, false,
+                "--assistant.sandbox.workspace-root=" + root,
+                "--assistant.mcp.server-id=local",
+                "--assistant.mcp.command[0]=" + Path.of(System.getProperty("java.home"), "bin", binary),
+                "--assistant.mcp.command[1]=-cp", "--assistant.mcp.command[2]=" + classpath,
+                "--assistant.mcp.command[3]=" + DemoMcpServer.class.getName(),
+                "--assistant.mcp.command[4]=normal")) {
+            var api = api(started);
+            var conversation = api.request("conversations", "{\"title\":\"A05\"}", null, true);
+            assertThat(conversation.status()).isEqualTo(201);
+            String path = "conversations/" + conversation.body().path("id").asText() + "/tasks";
+            var submission = api.request(path, "{\"text\":\"Read the note, echo and remember\"}", UUID.randomUUID(), true);
+            assertThat(submission.status()).isEqualTo(202);
+            UUID task = UUID.fromString(submission.body().path("id").asText());
+            var result = awaitTerminal(api, task);
+            assertThat(result.path("status").asText()).as(result.toString()).isEqualTo("SUCCEEDED");
+            assertThat(result.path("answer").asText()).isEqualTo("Task complete");
+
+            var requests = ArgumentCaptor.forClass(ChatRequest.class);
+            verify(llm, times(2)).chat(requests.capture(), any());
+            var followUp = requests.getValue().getMessages().stream()
+                .filter(message -> message.getRole() == Role.TOOL).toList();
+            assertThat(followUp).extracting(Message::getToolCallId).containsExactly("file-1", "mcp-1", "memory-1");
+            assertThat(json.readTree(followUp.get(0).getContent()).path("data").toString()).contains("workspace note");
+            assertThat(json.readTree(followUp.get(1).getContent()).at("/data/content/0/text").asText()).isEqualTo("mcp echo");
+            assertThat(json.readTree(followUp.get(2).getContent()).path("status").asText()).isEqualTo("SUCCESS");
+
+            var db = started.getBean(JdbcTemplate.class);
+            assertThat(db.queryForList("SELECT role FROM messages WHERE task_id = ? ORDER BY message_index",
+                String.class, task)).containsExactly("USER", "ASSISTANT", "TOOL", "TOOL", "TOOL", "ASSISTANT");
+            assertThat(db.queryForObject("SELECT text FROM memory_entries WHERE source_task_id = ?",
+                String.class, task)).isEqualTo("stored fact");
+        }
+    }
 
     @Test
     void persistsSharedTasksAcrossRestartAndDeliversOnlyToTheOwner() throws Exception {
@@ -301,20 +532,27 @@ class TaskChannelsIntegrationTest {
     }
 
     private ConfigurableApplicationContext start(boolean worker, TelegramClient transport) {
-        String database = System.getenv("D_TASK_TEST_DB_URL");
-        String url = database + (database.contains("?") ? "&" : "?") + "currentSchema=" + schema + ",public";
         var app = new SpringApplicationBuilder(AssistantApplication.class).profiles("task-demo");
         if (transport != null) {
             app.initializers(context -> ((GenericApplicationContext) context).registerBean(
                 "testTelegramClient", TelegramClient.class, () -> transport, bd -> bd.setPrimary(true)));
         }
-        return app.run(
+        return launch(app, worker, transport != null);
+    }
+
+    private ConfigurableApplicationContext launch(SpringApplicationBuilder app, boolean worker,
+            boolean telegram, String... extraArgs) {
+        String database = System.getenv("D_TASK_TEST_DB_URL");
+        String url = database + (database.contains("?") ? "&" : "?") + "currentSchema=" + schema + ",public";
+        String[] commonArgs = {
             "--server.port=0", "--spring.datasource.url=" + url, "--spring.flyway.default-schema=" + schema,
             "--spring.datasource.username=" + databaseUser(), "--spring.datasource.password=" + databasePassword(),
             "--assistant.owner.id=" + owner, "--assistant.owner.workspace-id=" + workspace,
             "--assistant.owner.cli-token=" + token, "--assistant.telegram.user-id=" + TELEGRAM_USER,
-            "--assistant.telegram.enabled=" + (transport != null), "--assistant.telegram.token=12345:test_token",
-            "--assistant.task.worker.enabled=" + worker);
+            "--assistant.telegram.enabled=" + telegram, "--assistant.telegram.token=12345:test_token",
+            "--assistant.task.worker.enabled=" + worker};
+        return app.run(java.util.stream.Stream.concat(java.util.Arrays.stream(commonArgs),
+            java.util.Arrays.stream(extraArgs)).toArray(String[]::new));
     }
 
     private static void prepareDatabase() throws Exception {
