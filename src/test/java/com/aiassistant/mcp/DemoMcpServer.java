@@ -5,7 +5,7 @@ import java.io.BufferedReader;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 
-// Small stdio peer for integration tests. It implements only the fixed echo demonstration.
+// Small stdio peer for integration tests, with deterministic success and failure responses.
 public class DemoMcpServer {
     public static void main(String[] args) throws Exception {
         var json = new ObjectMapper();
@@ -28,7 +28,8 @@ public class DemoMcpServer {
                 case "tools/list" -> {
                     if (!initialized) return;
                     boolean next = request.at("/params/cursor").asText().equals("more");
-                    var tool = result.putArray("tools").addObject().put("name", next ? "echo" : "about");
+                    boolean agentErrors = args[0].equals("agent-errors");
+                    var tool = result.putArray("tools").addObject().put("name", next ? "echo" : agentErrors ? "fail" : "about");
                     tool.putObject("inputSchema").put("type", "object");
                     if (!next || args[0].equals("cycle")) result.put("nextCursor", "more");
                 }

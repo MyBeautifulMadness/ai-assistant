@@ -104,8 +104,8 @@ class StdioMcpClientTest {
     }
 
     @Test
-    void agentCallsDiscoveredEchoAndReceivesItsReply() {
-        try (var client = client("ok")) {
+    void agentReceivesMcpFailureAndEchoInCallOrder() {
+        try (var client = client("agent-errors")) {
             var registry = new DefaultToolRegistry(List.of());
             new McpToolDiscovery(client, registry).afterSingletonsInstantiated();
             var execution = context(Instant.now().plusSeconds(30)).getExecution();
@@ -120,12 +120,18 @@ class StdioMcpClientTest {
                 if (chat.getMessages().getLast().getRole() == Role.USER) {
                     var echo = chat.getTools().stream().filter(t -> t.getName().equals("mcp_local_echo")).findFirst().orElseThrow();
                     assertThat(echo.getParameters().path("type").asText()).isEqualTo("object");
-                    var call = new ToolCall("model-call", echo.getName(), "{\"text\":\"hello\"}");
-                    return new ChatResponse(new Message(Role.ASSISTANT, null, List.of(call), null), FinishReason.TOOL_CALLS, null, "demo");
+                    assertThat(chat.getTools()).extracting(ToolDefinition::getName).contains("mcp_local_fail");
+                    var failed = new ToolCall("model-fail", "mcp_local_fail", "{}");
+                    var call = new ToolCall("model-echo", echo.getName(), "{\"text\":\"hello\"}");
+                    return new ChatResponse(new Message(Role.ASSISTANT, null, List.of(failed, call), null),
+                        FinishReason.TOOL_CALLS, null, "demo");
                 }
-                var reply = chat.getMessages().getLast();
-                assertThat(reply.getToolCallId()).isEqualTo("model-call");
-                assertThat(json.readTree(reply.getContent()).at("/data/content/0/text").asText()).isEqualTo("hello");
+                var results = chat.getMessages().stream().filter(message -> message.getRole() == Role.TOOL).toList();
+                assertThat(results).extracting(Message::getToolCallId).containsExactly("model-fail", "model-echo");
+                assertThat(json.readTree(results.getFirst().getContent()).at("/error/code").asText())
+                    .isEqualTo(ErrorCode.TOOL_FAILED.name());
+                assertThat(json.readTree(results.getLast().getContent()).at("/data/content/0/text").asText())
+                    .isEqualTo("hello");
                 return new ChatResponse(new Message(Role.ASSISTANT, "done", List.of(), null), FinishReason.STOP, null, "demo");
             });
             var agent = new DefaultAgent(llm, memory, registry, new DefaultToolExecutor(registry, json), json, "demo", 8192, 1024, 2);

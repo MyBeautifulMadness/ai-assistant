@@ -15,6 +15,7 @@ import com.aiassistant.gateway.LiteLlmClient;
 import com.sun.net.httpserver.HttpServer;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import com.fasterxml.jackson.databind.JsonNode;
 import static org.mockito.Mockito.mock;
@@ -95,8 +96,10 @@ class JdbcMessageHistoryTest {
             ExecutionContext old) throws Exception {
         var mapper = new ObjectMapper();
         var received = new AtomicReference<JsonNode>();
+        var compactionCalls = new AtomicInteger();
         var proxy = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         proxy.createContext("/v1/chat/completions", exchange -> {
+            compactionCalls.incrementAndGet();
             received.set(mapper.readTree(exchange.getRequestBody()));
             byte[] response = """
                 {"model":"test","choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"condensed"}}]}
@@ -127,8 +130,12 @@ class JdbcMessageHistoryTest {
             assertThat(received.get().path("messages").toString()).contains("complete group", "old fact");
             assertThat(prepared.getMessages()).extracting(Message::getContent).endsWith("latest answer", "continue");
             assertThat(history.loadSummary(context).orElseThrow().getThroughSequence()).isEqualTo(4);
+            assertThat(history.loadSummary(context).orElseThrow().getText()).isEqualTo("condensed");
             assertThat(history.loadHistory(context, 0)).hasSize(6);
-            assertThat(manager.prepare(request, context).isCompacted()).isFalse();
+            var next = manager.prepare(request, context);
+            assertThat(next.isCompacted()).isFalse();
+            assertThat(next.getMessages()).extracting(Message::getContent).anyMatch(text -> text.contains("condensed"));
+            assertThat(compactionCalls.get()).isEqualTo(1);
         } finally {
             proxy.stop(0);
         }
