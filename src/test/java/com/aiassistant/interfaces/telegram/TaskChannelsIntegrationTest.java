@@ -5,6 +5,10 @@ import com.aiassistant.config.OwnerIdentity;
 import com.aiassistant.contracts.common.ErrorCode;
 import com.aiassistant.contracts.common.ExecutionContext;
 import com.aiassistant.contracts.llm.ToolCall;
+import com.aiassistant.contracts.llm.Message;
+import com.aiassistant.contracts.llm.Role;
+import com.aiassistant.memory.JdbcMessageHistory;
+import java.util.List;
 import com.aiassistant.contracts.memory.ConversationService;
 import com.aiassistant.contracts.task.TaskService;
 import com.aiassistant.contracts.tool.ToolExecutor;
@@ -114,6 +118,10 @@ class TaskChannelsIntegrationTest {
 
         try (var app = start(true)) {
             var api = api(app);
+            var restored = app.getBean(JdbcMessageHistory.class).loadHistory(historyContext(conversation, interrupted), 0);
+            assertThat(restored).hasSize(4);
+            assertThat(restored.get(1).getMessage().getToolCalls().getFirst().getId()).isEqualTo("one");
+            assertThat(restored.get(2).getMessage().getToolCallId()).isEqualTo("one");
             var failed = awaitTerminal(api, interrupted);
             assertThat(failed.path("status").asText()).isEqualTo("FAILED");
             assertThat(failed.at("/error/code").asText()).isEqualTo(ErrorCode.INTERRUPTED.name());
@@ -248,24 +256,20 @@ class TaskChannelsIntegrationTest {
 
     private void assertPublicHistory(ConfigurableApplicationContext app, Api api, UUID conversation, UUID task)
             throws Exception {
-        var db = app.getBean(JdbcTemplate.class);
-        addMessage(db, conversation, task, 1, "USER", "{\"role\":\"USER\",\"content\":\"hello\"}");
-        addMessage(db, conversation, task, 2, "ASSISTANT", """
-            {"role":"ASSISTANT","content":"hidden","toolCalls":[{"id":"one","name":"read","arguments":"{}"}]}
-            """);
-        addMessage(db, conversation, task, 3, "TOOL", "{\"role\":\"TOOL\",\"content\":\"private\",\"toolCallId\":\"one\"}");
-        addMessage(db, conversation, task, 4, "ASSISTANT", "{\"role\":\"ASSISTANT\",\"content\":\"answer\"}");
+        var history = app.getBean(JdbcMessageHistory.class);
+        var context = historyContext(conversation, task);
+        history.append(new Message(Role.USER, "hello", List.of(), null), context, 0);
+        history.append(new Message(Role.ASSISTANT, "hidden", List.of(new ToolCall("one", "read", "{}")), null), context, 1);
+        history.append(new Message(Role.TOOL, "private", List.of(), "one"), context, 2);
+        history.append(new Message(Role.ASSISTANT, "answer", List.of(), null), context, 3);
         var page = api.request("conversations/" + conversation + "/messages?offset=1&limit=1", null, null, true).body();
         assertThat(page.at("/items/0/content").asText()).isEqualTo("answer");
         assertThat(page.at("/items/0/sequence").asInt()).isEqualTo(4);
         assertThat(page.path("hasMore").asBoolean()).isFalse();
     }
 
-    private void addMessage(JdbcTemplate db, UUID conversation, UUID task, int sequence, String role, String value) {
-        db.update("""
-            INSERT INTO messages (id, owner_id, conversation_id, task_id, sequence, message_index, role, message)
-            VALUES (?, ?, ?, ?, ?, ?, ?, CAST(? AS jsonb))
-            """, UUID.randomUUID(), owner, conversation, task, sequence, sequence - 1, role, value);
+    private ExecutionContext historyContext(UUID conversation, UUID task) {
+        return new ExecutionContext(owner, conversation, task, "1".repeat(32), workspace, ".", Instant.now().plusSeconds(60));
     }
 
     private JsonNode awaitTerminal(Api api, UUID task) throws Exception {

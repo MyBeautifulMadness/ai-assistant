@@ -30,7 +30,7 @@ import java.time.Instant;
 import java.util.List;
 
 @Component
-@Lazy // The backend can start before the ContextManager and worker are integrated.
+@Lazy
 public class DefaultAgent implements Agent {
     private final LlmClient llm;
     private final ContextManager contextManager;

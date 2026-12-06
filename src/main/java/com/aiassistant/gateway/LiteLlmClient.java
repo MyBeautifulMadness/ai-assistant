@@ -210,6 +210,16 @@ public class LiteLlmClient implements LlmClient {
         }
         remainingTime(context);
         int status = response.statusCode();
+        if (status == 400 || status == 413) {
+            try {
+                JsonNode error = json.readTree(response.body());
+                if (error != null && "context_length_exceeded".equals(error.at("/error/code").asText())) {
+                    throw failure(ErrorCode.CONTEXT_OVERFLOW, "Model context window exceeded", false);
+                }
+            } catch (JsonProcessingException ignored) {
+                // Non-JSON gateway failures follow the HTTP status mapping below.
+            }
+        }
         if (status == 429) {
             throw failure(ErrorCode.RATE_LIMITED, "LiteLLM rate limit exceeded", true);
         }

@@ -110,6 +110,16 @@ class LiteLlmClientTest {
     }
 
     @Test
+    void reportsProviderContextOverflow() {
+        reply("/v1/chat/completions", 400, """
+            {"error":{"code":"context_length_exceeded"}}
+            """);
+        var error = assertThrows(ContractException.class,
+            () -> client.chat(textRequest(), context(Instant.now().plusSeconds(5))));
+        assertEquals(ErrorCode.CONTEXT_OVERFLOW, error.getError().getCode());
+    }
+
+    @Test
     void rejectsMalformedSuccessfulResponse() {
         reply("/v1/chat/completions", 200, "{");
 
