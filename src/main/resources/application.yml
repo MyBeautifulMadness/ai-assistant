@@ -54,6 +54,8 @@ assistant:
     token: ${TELEGRAM_BOT_TOKEN:}
     user-id: ${TELEGRAM_USER_ID:}
     chat-id: ${TELEGRAM_CHAT_ID:}
+  search:
+    brave-api-key: ${BRAVE_SEARCH_API_KEY:}
   calendar:
     google:
       calendar-id: ${GOOGLE_CALENDAR_ID:primary}
