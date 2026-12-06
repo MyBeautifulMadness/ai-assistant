@@ -1,6 +1,17 @@
 package com.aiassistant.mcp;
 
 import com.aiassistant.contracts.common.*;
+import com.aiassistant.agent.DefaultAgent;
+import com.aiassistant.agent.DefaultToolExecutor;
+import com.aiassistant.agent.DefaultToolRegistry;
+import com.aiassistant.contracts.agent.AgentRequest;
+import com.aiassistant.contracts.llm.*;
+import com.aiassistant.contracts.memory.ContextManager;
+import com.aiassistant.contracts.memory.PreparedContext;
+import com.aiassistant.contracts.mcp.McpServerInfo;
+import com.aiassistant.contracts.mcp.McpCallResult;
+import com.aiassistant.contracts.tool.ToolDefinition;
+import static org.mockito.Mockito.*;
 import com.aiassistant.contracts.mcp.McpClient;
 import com.aiassistant.contracts.mcp.McpToolDefinition;
 import com.aiassistant.contracts.tool.ToolExecutionContext;
@@ -82,6 +93,7 @@ class StdioMcpClientTest {
     @Test
     void springConfigurationIsOptionalAndLaunchFailureIsControlled() {
         var runner = new org.springframework.boot.test.context.runner.ApplicationContextRunner()
+            .withBean(com.aiassistant.contracts.tool.ToolRegistry.class, () -> new com.aiassistant.agent.DefaultToolRegistry(List.of()))
             .withBean(ObjectMapper.class, () -> json).withUserConfiguration(McpConfiguration.class);
         runner.run(app -> assertThat(app).doesNotHaveBean(McpClient.class));
         runner.withPropertyValues("assistant.mcp.server-id=test", "assistant.mcp.command[0]=missing-mcp-" + UUID.randomUUID(),
@@ -89,6 +101,66 @@ class StdioMcpClientTest {
                 assertThat(app).hasSingleBean(McpClient.class);
                 assertCode(app.getBean(McpClient.class)::initialize, ErrorCode.MCP_UNAVAILABLE);
             });
+    }
+
+    @Test
+    void agentCallsDiscoveredEchoAndReceivesItsReply() {
+        try (var client = client("ok")) {
+            var registry = new DefaultToolRegistry(List.of());
+            new McpToolDiscovery(client, registry).afterSingletonsInstantiated();
+            var execution = context(Instant.now().plusSeconds(30)).getExecution();
+            var memory = mock(ContextManager.class);
+            var messages = new java.util.ArrayList<Message>();
+            messages.add(new Message(Role.USER, "echo hello", List.of(), null));
+            when(memory.prepare(any(), eq(execution))).thenAnswer(c -> new PreparedContext(messages, 100, false));
+            doAnswer(c -> { messages.add(c.getArgument(0)); return null; }).when(memory).append(any(), anyInt(), eq(execution));
+            var llm = mock(LlmClient.class);
+            when(llm.chat(any(), eq(execution))).thenAnswer(c -> {
+                ChatRequest chat = c.getArgument(0);
+                if (chat.getMessages().getLast().getRole() == Role.USER) {
+                    var echo = chat.getTools().stream().filter(t -> t.getName().equals("mcp_local_echo")).findFirst().orElseThrow();
+                    assertThat(echo.getParameters().path("type").asText()).isEqualTo("object");
+                    var call = new ToolCall("model-call", echo.getName(), "{\"text\":\"hello\"}");
+                    return new ChatResponse(new Message(Role.ASSISTANT, null, List.of(call), null), FinishReason.TOOL_CALLS, null, "demo");
+                }
+                var reply = chat.getMessages().getLast();
+                assertThat(reply.getToolCallId()).isEqualTo("model-call");
+                assertThat(json.readTree(reply.getContent()).at("/data/content/0/text").asText()).isEqualTo("hello");
+                return new ChatResponse(new Message(Role.ASSISTANT, "done", List.of(), null), FinishReason.STOP, null, "demo");
+            });
+            var agent = new DefaultAgent(llm, memory, registry, new DefaultToolExecutor(registry, json), json, "demo", 8192, 1024, 2);
+            assertThat(agent.run(new AgentRequest(execution, "echo hello")).getAnswer()).isEqualTo("done");
+        }
+    }
+
+    @Test
+    void normalizesCollisionsAndBoundsUntrustedContent() {
+        var client = mock(McpClient.class);
+        when(client.initialize()).thenReturn(new McpServerInfo("local", "2025-03-26", "demo", "1"));
+        var schema = json.createObjectNode().put("type", "object");
+        String longName = "long".repeat(25);
+        when(client.listTools()).thenReturn(List.of(new McpToolDefinition("a.b", null, schema),
+            new McpToolDefinition("a_b", null, schema), new McpToolDefinition(longName, null, schema),
+            new McpToolDefinition("invalid", null, schema.deepCopy().put("unexpected", true))));
+        var registry = new DefaultToolRegistry(List.of());
+        new McpToolDiscovery(client, registry).afterSingletonsInstantiated();
+        var ctx = context(Instant.now().plusSeconds(5)).getExecution();
+        var defs = registry.definitions(ctx);
+        assertThat(defs).hasSize(3);
+        assertThat(defs).extracting(ToolDefinition::getName).doesNotHaveDuplicates().allMatch(n -> n.matches("[A-Za-z0-9_-]{1,64}"));
+        String alias = defs.stream().filter(d -> d.getDescription().equals("a.b")).findFirst().orElseThrow().getName();
+        var content = json.createArrayNode();
+        content.addObject().put("type", "image").put("data", "secret");
+        content.addObject().put("type", "text").put("text", "x".repeat(20000));
+        when(client.callTool(eq("a.b"), any(), any())).thenReturn(new McpCallResult(content, null, true));
+        var executor = new DefaultToolExecutor(registry, json);
+        var call = new ToolCall("id", alias, "{}");
+        var result = executor.execute(call, ctx);
+        assertThat(result.getError().getCode()).isEqualTo(ErrorCode.TOOL_FAILED);
+        assertThat(result.isTruncated()).isTrue();
+        assertThat(result.getData().toString()).contains("omitted").doesNotContain("secret", "xxxx");
+        when(client.callTool(eq("a.b"), any(), any())).thenThrow(new ContractException(new ErrorInfo(ErrorCode.MCP_UNAVAILABLE, "offline", false)));
+        assertThat(executor.execute(call, ctx).getError().getCode()).isEqualTo(ErrorCode.MCP_UNAVAILABLE);
     }
 
     private static void assertCode(org.assertj.core.api.ThrowableAssert.ThrowingCallable action, ErrorCode code) {

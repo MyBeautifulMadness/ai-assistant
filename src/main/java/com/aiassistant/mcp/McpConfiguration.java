@@ -18,6 +18,11 @@ class McpConfiguration {
     @ConfigurationProperties("assistant.mcp")
     record Settings(String serverId, List<String> command, Duration timeout) {}
 
+    @Bean
+    McpToolDiscovery mcpToolDiscovery(McpClient client, com.aiassistant.contracts.tool.ToolRegistry registry) {
+        return new McpToolDiscovery(client, registry);
+    }
+
     @Bean(destroyMethod = "close")
     McpClient mcpClient(Settings settings, ObjectMapper mapper) {
         return new StdioMcpClient(mapper, settings.serverId(), settings.command(),
