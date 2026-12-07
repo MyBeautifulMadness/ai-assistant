@@ -113,6 +113,34 @@ try { mvn -B -Dtest=WindowsSandboxSmokeTest test } finally { Remove-Item Env:RUN
 
 LiteLLM выбирает модели по алиасам из [конфигурации шлюза](infra/litellm/config.yaml). После запросов токены и стоимость в долларах доступны администратору в журнале расходов LiteLLM. Учёт сохраняется в отдельном томе PostgreSQL. При исчерпании бюджета задача завершается с `BUDGET_EXCEEDED`. Кредиты провайдера оплачиваются отдельно. [Бюджеты LiteLLM](https://docs.litellm.ai/docs/proxy/key_budgets) · [Журнал расходов](https://docs.litellm.ai/docs/proxy/logging)
 
+### Локальная модель через LiteLLM
+
+На Windows с NVIDIA GPU используйте Docker Desktop в режиме Linux-контейнеров с WSL2. Для нового запуска скопируйте `.env.example` в `.env` и задайте `DB_PASSWORD`, `LITELLM_DB_PASSWORD` и `LITELLM_MASTER_KEY` с префиксом `sk-`. Если базы уже созданы, используйте их текущие пароли. Заполните настройки владельца и CLI по инструкции выше. Добавьте в локальный `.env`:
+
+```dotenv
+COMPOSE_FILE=docker-compose.yml;docker-compose.local-model.yml
+DB_URL=jdbc:postgresql://127.0.0.1:55432/assistant
+EMBEDDING_MODEL=assistant-embedding-local
+TASK_WORKER_ENABLED=true
+```
+
+Локальный профиль публикует PostgreSQL на порту 55432. Java из IntelliJ обращается к этому порту, а сервисы в Compose используют адрес `postgres:5432`. Запустите зависимости и загрузите модели в том Ollama. Загрузка нужна при первой настройке или после удаления тома.
+
+```powershell
+docker compose --profile llm up -d postgres ollama
+docker compose exec -T ollama ollama pull qwen3:4b-instruct-2507-q4_K_M
+docker compose exec -T ollama ollama pull qwen3-embedding:4b
+docker compose cp .\infra\ollama\embeddings.Modelfile ollama:/tmp/embeddings.Modelfile
+docker compose exec -T ollama ollama create assistant-embedding-qwen3:4b-local -f /tmp/embeddings.Modelfile
+docker compose --profile llm --profile observability up -d litellm jaeger
+```
+
+В панели LiteLLM (`http://127.0.0.1:4000/ui`) создайте виртуальный ключ с доступом к `assistant-chat` и `assistant-embedding-local` и сохраните его в `LITELLM_API_KEY`. Для входа используйте `admin` и свой `LITELLM_MASTER_KEY`. Запустите `AssistantApplication` из IntelliJ с этим `.env` в **Environment variables** и с корнем проекта в качестве **Working directory**. Для запуска через CLI и Telegram используйте обычные команды и настройки каналов. Ollama обрабатывает запросы чата и embeddings на этом ПК. `OPENAI_API_KEY` для локального профиля можно оставить пустым. Для живых запросов к Telegram, Google Calendar и Brave Search используются настройки этих сервисов.
+
+Чат-модель работает на GPU, embeddings — на CPU. Ollama держит обе модели в памяти до 15 минут после последнего использования. Перед демонстрацией отправьте пробную задачу через CLI, чтобы дождаться загрузки моделей и прогрева видеокарты.
+
+Векторная память новых задач использует локальные embeddings из 1536 чисел. Факты, сохранённые через другую embedding-модель, остаются в БД и доступны при использовании той модели. [Ollama в Docker](https://docs.ollama.com/docker) · [Совместимость Ollama с API OpenAI](https://docs.ollama.com/api/openai-compatibility)
+
 ### Трассировка и расходы (A07)
 
 Для просмотра трасс в Docker Compose добавить в локальный `.env`:

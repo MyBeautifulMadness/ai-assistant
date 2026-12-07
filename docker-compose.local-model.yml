@@ -1,0 +1,28 @@
+services:
+  postgres:
+    ports: !override
+      - '127.0.0.1:55432:5432'
+  litellm:
+    depends_on:
+      ollama:
+        condition: service_started
+    volumes:
+      - ./infra/litellm/config.local.yaml:/app/config.yaml:ro
+  ollama:
+    profiles: [llm]
+    # Ollama 0.40.21
+    image: ollama/ollama@sha256:8079c3b9ed3c128e1eb2f5f59157f5ad895b7050eb8a9fcd4c06f496b282c3fd
+    gpus: all
+    environment:
+      OLLAMA_NO_CLOUD: '1'
+      OLLAMA_CONTEXT_LENGTH: '16384'
+      OLLAMA_NUM_PARALLEL: '1'
+      OLLAMA_MAX_LOADED_MODELS: '2'
+      OLLAMA_KEEP_ALIVE: 15m
+      OLLAMA_FLASH_ATTENTION: '1'
+      OLLAMA_KV_CACHE_TYPE: q8_0
+    volumes:
+      - ollama-models:/root/.ollama
+
+volumes:
+  ollama-models:
