@@ -38,11 +38,12 @@ class WebSearchToolTest {
     @AfterEach void stop() { server.stop(0); }
 
     @Test
-    void dispatchesSearchAndMapsBraveResults() throws Exception {
+    void dispatchesSearchAndLimitsOpenWebUiResults() throws Exception {
         reply(200, """
-            {"type":"search","query":{"more_results_available":true},"web":{"results":[
-              {"title":"Example","url":"https://example.com","description":"Example snippet"}
-            ]}}
+            {"status":true,"items":[
+              {"title":"Example","link":"https://example.com","snippet":"Example snippet"},
+              {"title":"Next","link":"https://example.org","snippet":"Next snippet"}
+            ]}
             """);
         var result = executor("test-key").execute(new ToolCall("call1", "web_search",
                 "{\"query\":\"Java & Maven\",\"limit\":1}"), context());
@@ -51,8 +52,9 @@ class WebSearchToolTest {
         assertEquals("Example", item.path("title").asText());
         assertEquals("https://example.com", item.path("url").asText());
         assertEquals("Example snippet", item.path("snippet").asText());
+        assertEquals(1, result.getData().path("results").size());
         assertTrue(result.isTruncated());
-        assertEquals("GET /search?q=Java%20%26%20Maven&count=1&text_decorations=false test-key", request.get());
+        assertEquals("POST /search Bearer test-key null {\"queries\":[\"Java & Maven\"]}", request.get());
     }
 
     @Test
@@ -83,7 +85,9 @@ class WebSearchToolTest {
         server.createContext("/search", exchange -> {
             try (exchange) {
                 request.set(exchange.getRequestMethod() + " " + exchange.getRequestURI() + " "
-                        + exchange.getRequestHeaders().getFirst("X-Subscription-Token"));
+                        + exchange.getRequestHeaders().getFirst("Authorization") + " "
+                        + exchange.getRequestHeaders().getFirst("Upgrade") + " "
+                        + new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
                 byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
                 exchange.sendResponseHeaders(status, bytes.length);
                 exchange.getResponseBody().write(bytes);

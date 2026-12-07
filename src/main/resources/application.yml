@@ -55,7 +55,8 @@ assistant:
     user-id: ${TELEGRAM_USER_ID:}
     chat-id: ${TELEGRAM_CHAT_ID:}
   search:
-    brave-api-key: ${BRAVE_SEARCH_API_KEY:}
+    open-webui-url: ${OPEN_WEBUI_URL:http://127.0.0.1:3000}
+    open-webui-api-key: ${OPEN_WEBUI_API_KEY:}
   calendar:
     google:
       calendar-id: ${GOOGLE_CALENDAR_ID:primary}

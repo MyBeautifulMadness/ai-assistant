@@ -26,9 +26,11 @@ class WebSearchTool implements Tool {
     private final ToolDefinition definition;
 
     @Autowired
-    WebSearchTool(PublicApiHttp http, ObjectMapper json, @Value("${assistant.search.brave-api-key:}") String key)
+    WebSearchTool(PublicApiHttp http, ObjectMapper json,
+            @Value("${assistant.search.open-webui-url}") String baseUrl,
+            @Value("${assistant.search.open-webui-api-key:}") String key)
             throws JsonProcessingException {
-        this(http, json, URI.create("https://api.search.brave.com/res/v1/web/search"), key);
+        this(http, json, URI.create(baseUrl.replaceAll("/+$", "") + "/api/v1/retrieval/process/web/search"), key);
     }
 
     WebSearchTool(PublicApiHttp http, ObjectMapper json, URI endpoint, String key) throws JsonProcessingException {
@@ -49,15 +51,13 @@ class WebSearchTool implements Tool {
         if (key.isEmpty()) {
             throw PublicApiHttp.failure(ErrorCode.INTEGRATION_UNAVAILABLE, "Web search is not configured", false);
         }
-        URI uri = URI.create(endpoint + "?q=" + PublicApiHttp.encode(query) + "&count=" + limit + "&text_decorations=false");
-        JsonNode response = http.get(uri, Map.of("Accept", "application/json", "X-Subscription-Token", key),
+        var request = json.createObjectNode();
+        request.putArray("queries").add(query);
+        JsonNode response = http.postJson(endpoint, Map.of("Accept", "application/json", "Authorization", "Bearer " + key), request,
                 context.getExecution().getDeadline());
-        if (!response.isObject() || !("search".equals(response.path("type").asText()))) {
+        if (!response.isObject() || !response.path("status").asBoolean()) {
             throw PublicApiHttp.invalidResponse();
         }
-        JsonNode web = response.path("web");
-        JsonNode results = web.isMissingNode() ? json.createArrayNode() : web.path("results");
-        return PublicSearchResults.map(json, results, limit, "title", "url", "description", "snippet",
-                response.path("query").path("more_results_available").asBoolean());
+        return PublicSearchResults.map(json, response.path("items"), limit, "title", "link", "snippet", "snippet", false);
     }
 }
