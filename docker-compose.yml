@@ -76,7 +76,8 @@ services:
       GOOGLE_CALENDAR_CLIENT_SECRET: ${GOOGLE_CALENDAR_CLIENT_SECRET:-}
       GOOGLE_CALENDAR_REFRESH_TOKEN: ${GOOGLE_CALENDAR_REFRESH_TOKEN:-}
       EXTERNAL_CALENDAR_REGION: ${EXTERNAL_CALENDAR_REGION:-england-and-wales}
-      BRAVE_SEARCH_API_KEY: ${BRAVE_SEARCH_API_KEY:-}
+      OPEN_WEBUI_URL: ${OPEN_WEBUI_CONTAINER_URL:-http://open-webui:8080}
+      OPEN_WEBUI_API_KEY: ${OPEN_WEBUI_API_KEY:-}
     ports:
       - "127.0.0.1:8080:8080"
     volumes:
@@ -84,6 +85,37 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+  open-webui:
+    profiles: [search]
+    image: ghcr.io/open-webui/open-webui:v0.13.5-slim
+    environment:
+      WEBUI_ADMIN_EMAIL: ${OPEN_WEBUI_ADMIN_EMAIL:-}
+      WEBUI_ADMIN_PASSWORD: ${OPEN_WEBUI_ADMIN_PASSWORD:-}
+      ENABLE_SIGNUP: "false"
+      ENABLE_API_KEYS: "true"
+      ENABLE_API_KEYS_ENDPOINT_RESTRICTIONS: "true"
+      API_KEYS_ALLOWED_ENDPOINTS: /api/v1/retrieval/process/web/search
+      ENABLE_WEB_SEARCH: "true"
+      WEB_SEARCH_ENGINE: searxng
+      SEARXNG_QUERY_URL: http://searxng:8080/search
+      WEB_SEARCH_RESULT_COUNT: "10"
+      BYPASS_WEB_SEARCH_WEB_LOADER: "true"
+      BYPASS_WEB_SEARCH_EMBEDDING_AND_RETRIEVAL: "true"
+      ENABLE_OLLAMA_API: "false"
+      ENABLE_OPENAI_API: "false"
+    ports:
+      - "127.0.0.1:${OPEN_WEBUI_PORT:-3000}:8080"
+    volumes:
+      - open-webui-data:/app/backend/data
+    depends_on:
+      - searxng
+  searxng:
+    profiles: [search]
+    image: ghcr.io/searxng/searxng:2026.11.18-b867c56a5
+    environment:
+      SEARXNG_SECRET: ${SEARXNG_SECRET:-}
+    volumes:
+      - ./infra/searxng/settings.yml:/etc/searxng/settings.yml:ro
   jaeger:
     profiles: [observability]
     image: jaegertracing/jaeger:2.11.0
@@ -93,3 +125,4 @@ services:
 volumes:
   assistant-db:
   litellm-db:
+  open-webui-data:

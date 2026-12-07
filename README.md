@@ -58,7 +58,13 @@ assistant:
 
 ## Интернет-поиск и GitHub (C08)
 
-Для `web_search` добавьте ключ Brave Search API в локальный `.env` как `BRAVE_SEARCH_API_KEY` и пересоздайте backend. При запуске из IDE передайте переменную через окружение. Ключ требуется для запросов к Brave. [Документация Brave](https://api-dashboard.search.brave.com/api-reference/web/search/get)
+`web_search` использует Open WebUI с локальным SearXNG. Платная подписка и ключ поискового провайдера не нужны. Open WebUI получает заголовки, ссылки и сниппеты без загрузки страниц и расчёта embeddings.
+
+1. Задайте в `.env` значения `OPEN_WEBUI_ADMIN_EMAIL`, `OPEN_WEBUI_ADMIN_PASSWORD` и случайный `SEARXNG_SECRET`. При первом запуске Open WebUI создаст администратора с этими данными.
+2. Запустите поиск командой `docker compose --profile search up -d open-webui`. Откройте [Open WebUI](http://127.0.0.1:3000), войдите и создайте ключ в настройках аккаунта. Compose уже включает веб-поиск и выбирает движок SearXNG. Ключ ограничен операцией веб-поиска.
+3. Сохраните локальный ключ в `.env` как `OPEN_WEBUI_API_KEY` и пересоздайте backend командой `docker compose --profile backend up -d --build backend`. При запуске backend из IDE передайте этот ключ через окружение и задайте `OPEN_WEBUI_URL`, если используете порт, отличный от 3000.
+
+SearXNG обращается к внешним поисковым системам, поэтому для поиска нужен интернет. [Настройка SearXNG в Open WebUI](https://docs.openwebui.com/features/chat-conversations/web-search/providers/searxng/)
 
 `github_search` ищет публичные репозитории. `github_read_file` читает текстовый файл UTF-8 по параметрам `repository` в формате `owner/name`, `path` и необязательному `ref`. Оба инструмента используют публичные GET-операции GitHub без токена и подчиняются лимитам анонимного доступа. [Поиск GitHub](https://docs.github.com/en/rest/search/search#search-repositories) · [Чтение файлов](https://docs.github.com/en/rest/repos/contents#get-repository-content)
 

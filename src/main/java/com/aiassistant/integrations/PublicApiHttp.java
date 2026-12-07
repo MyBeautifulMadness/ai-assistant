@@ -40,12 +40,22 @@ public class PublicApiHttp {
     }
 
     public JsonNode get(URI uri, Map<String, String> headers, Instant deadline) {
+        return send(HttpRequest.newBuilder(uri).GET(), headers, deadline);
+    }
+
+    public JsonNode postJson(URI uri, Map<String, String> headers, JsonNode body, Instant deadline) {
+        return send(HttpRequest.newBuilder(uri).version(HttpClient.Version.HTTP_1_1)
+                .header("Content-Type", "application/json")
+                .POST(HttpRequest.BodyPublishers.ofString(body.toString())), headers, deadline);
+    }
+
+    private JsonNode send(HttpRequest.Builder request, Map<String, String> headers, Instant deadline) {
         Duration remaining = Duration.between(Instant.now(), deadline);
         if (remaining.isNegative() || remaining.isZero()) {
             throw deadlineExceeded();
         }
         Duration timeout = remaining.compareTo(REQUEST_TIMEOUT) < 0 ? remaining : REQUEST_TIMEOUT;
-        var request = HttpRequest.newBuilder(uri).timeout(timeout).GET();
+        request.timeout(timeout);
         headers.forEach(request::header);
         var pending = client.sendAsync(request.build(), info -> info.statusCode() == 200
                 ? new LimitedBody() : HttpResponse.BodySubscribers.replacing(new byte[0]));
