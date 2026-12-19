@@ -1,5 +1,7 @@
 package com.aiassistant.cli;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -7,9 +9,11 @@ import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
 import java.io.PrintWriter;
+import java.io.StringReader;
 import java.io.StringWriter;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -30,6 +34,92 @@ class AssistantCliTest {
     @AfterEach
     void stop() {
         server.stop(0);
+    }
+
+    @Test
+    void defaultCommandKeepsConversationAndShowsAnswersWithoutJson() {
+        var dialog = UUID.randomUUID();
+        var task = UUID.randomUUID();
+        var keys = new CopyOnWriteArrayList<String>();
+        var texts = new CopyOnWriteArrayList<String>();
+        var created = new CopyOnWriteArrayList<String>();
+        var mapper = new ObjectMapper();
+        server.createContext("/api/v1/conversations", exchange -> {
+            created.add(mapper.readTree(exchange.getRequestBody()).path("title").asText());
+            reply(exchange, 201, "{\"id\":\"" + dialog + "\"}");
+        });
+        server.createContext("/api/v1/conversations/" + dialog + "/tasks", exchange -> {
+            keys.add(exchange.getRequestHeaders().getFirst("Idempotency-Key"));
+            texts.add(mapper.readTree(exchange.getRequestBody()).path("text").asText());
+            reply(exchange, 202, "{\"id\":\"" + task + "\",\"status\":\"QUEUED\"}");
+        });
+        server.createContext("/api/v1/tasks/" + task, exchange ->
+            reply(exchange, 200, "{\"status\":\"SUCCEEDED\",\"answer\":\"Ответ получен\"}"));
+
+        assertThat(chat("\nПривет, агент!\n//etc/example\n/status\n/exit\nлишнее\n")).isZero();
+        assertThat(created).containsExactly("CLI");
+        assertThat(texts).containsExactly("Привет, агент!", "/etc/example");
+        assertThat(keys).hasSize(2).doesNotHaveDuplicates().allSatisfy(UUID::fromString);
+        assertThat(stdout.toString()).contains("Ассистент > Ответ получен", "Чат закрыт")
+            .doesNotContain("QUEUED", "SUCCEEDED", TOKEN);
+        assertThat(stderr.toString()).isEmpty();
+    }
+
+    @Test
+    void chatUsesStableMenuNumbersAndSurvivesInvalidCommandsAndApiErrors() {
+        var dialog = UUID.randomUUID();
+        var task = UUID.randomUUID();
+        var paths = new CopyOnWriteArrayList<String>();
+        server.createContext("/api/v1/", exchange -> {
+            String path = exchange.getRequestURI().getPath().substring("/api/v1/".length());
+            paths.add(path);
+            if (path.equals("conversations")) {
+                reply(exchange, 200, "{\"items\":[{\"id\":\"" + dialog + "\",\"title\":\"Тест Telegram\"}]}");
+            } else if (path.equals("conversations/" + dialog + "/tasks")) {
+                reply(exchange, 200, "{\"items\":[{\"id\":\"" + task + "\",\"source\":\"TELEGRAM\",\"status\":\"FAILED\"}]}");
+            } else if (path.equals("tasks/" + task)) {
+                reply(exchange, 200, "{\"status\":\"FAILED\",\"error\":{\"code\":\"INTERRUPTED\",\"message\":\"Сбой\"}}");
+            } else if (path.equals("reminders")) {
+                reply(exchange, 200, "{\"items\":[{\"status\":\"ACTIVE\",\"text\":\"Защита\"}]}");
+            } else {
+                reply(exchange, 404, "{\"error\":{\"code\":\"NOT_FOUND\",\"message\":\"Нет диалога\"}}");
+            }
+        });
+        String input = "/start\n/typo\n/use 2\n/conversations\n/use 1\n/use " + UUID.randomUUID()
+            + "\n/tasks\n/status 1\n/reminders\n";
+        assertThat(chat(input, "chat")).isZero();
+        assertThat(paths).hasSize(6);
+        assertThat(stdout.toString()).contains("Неизвестная команда", "Тест Telegram",
+            "Выбран диалог " + dialog, "Нет диалога", "TELEGRAM", "INTERRUPTED", "Защита", "Чат закрыт");
+    }
+
+    @Test
+    void keepsSingleCommandSubmitAndWaitForScripts() {
+        var dialog = UUID.randomUUID();
+        var task = UUID.randomUUID();
+        server.createContext("/api/v1/conversations/" + dialog + "/tasks", exchange ->
+            reply(exchange, 202, "{\"id\":\"" + task + "\",\"status\":\"QUEUED\"}"));
+        server.createContext("/api/v1/tasks/" + task, exchange ->
+            reply(exchange, 200, "{\"status\":\"SUCCEEDED\",\"answer\":\"OK\"}"));
+        assertThat(chat("", "submit", dialog.toString(), "hello", "--wait")).isZero();
+        assertThat(stdout.toString()).contains("QUEUED", "OK").doesNotContain("Вы >");
+        assertThat(stderr.toString()).contains("Idempotency-Key").doesNotContain(TOKEN);
+    }
+
+    private int chat(String input, String... args) {
+        var cli = new AssistantCli(TOKEN, new StringReader(input)).commandLine()
+            .setOut(new PrintWriter(stdout, true)).setErr(new PrintWriter(stderr, true));
+        var options = new java.util.ArrayList<>(java.util.List.of("--url", "http://127.0.0.1:" + server.getAddress().getPort()));
+        options.addAll(java.util.List.of(args));
+        return cli.execute(options.toArray(String[]::new));
+    }
+
+    private void reply(HttpExchange exchange, int code, String json) throws IOException {
+        try (exchange) {
+            var bytes = json.getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(code, bytes.length);
+            exchange.getResponseBody().write(bytes);
+        }
     }
 
     @Test

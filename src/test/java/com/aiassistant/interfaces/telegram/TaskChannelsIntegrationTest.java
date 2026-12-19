@@ -324,13 +324,16 @@ class TaskChannelsIntegrationTest {
             gateway.calls.clear();
 
             gateway.replies.addAll(List.of(embedding(), answer(finalAnswer)));
-            var cliOutput = runCli(app, root, "submit", conversation.toString(), followUp, "--wait");
-            assertThat(cliOutput.lines().toList()).contains(finalAnswer);
+            var cliOutput = runCli(app, root, "/conversations\n/use " + conversation
+                + "\n/history\n" + followUp + "\n/exit\n", "chat");
+            assertThat(cliOutput).contains(firstPrompt, firstAnswer, finalAnswer);
             var tasks = api.request(tasksPath, null, null, true).body().path("items");
             assertThat(tasks).hasSize(2);
             var cliTask = tasks.get(0);
             assertThat(cliTask.path("source").asText()).isEqualTo("CLI");
             assertThat(cliTask.path("answer").asText()).isEqualTo(finalAnswer);
+            assertThat(runCli(app, root, "", "result", cliTask.path("id").asText(), "--wait").strip())
+                .isEqualTo(finalAnswer);
             bot.handleUpdate(501, message(TELEGRAM_USER, TELEGRAM_USER, "private",
                 "/status " + cliTask.path("id").asText()));
             verify(client).send(eq(TELEGRAM_USER), contains(finalAnswer));
@@ -346,7 +349,7 @@ class TaskChannelsIntegrationTest {
         }
     }
 
-    private String runCli(ConfigurableApplicationContext app, Path outputDir, String... args) throws Exception {
+    private String runCli(ConfigurableApplicationContext app, Path outputDir, String input, String... args) throws Exception {
         int port = ((ServletWebServerApplicationContext) app).getWebServer().getPort();
         String binary = System.getProperty("os.name").startsWith("Windows") ? "java.exe" : "java";
         var command = new ArrayList<>(List.of(Path.of(System.getProperty("java.home"), "bin", binary).toString(),
@@ -358,6 +361,9 @@ class TaskChannelsIntegrationTest {
         processBuilder.environment().put("CLI_TOKEN", token);
         var process = processBuilder.start();
         try {
+            try (var stdin = process.getOutputStream()) {
+                stdin.write(input.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            }
             assertThat(process.waitFor(30, TimeUnit.SECONDS)).as("CLI completed in time").isTrue();
             var result = Files.readString(output);
             assertThat(process.exitValue()).as(result).isZero();

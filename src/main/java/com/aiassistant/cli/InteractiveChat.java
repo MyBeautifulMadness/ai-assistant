@@ -1,0 +1,224 @@
+package com.aiassistant.cli;
+
+import com.aiassistant.cli.AssistantCli.CliFailure;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.JsonNodeFactory;
+
+import java.io.BufferedReader;
+import java.io.IOException;
+import java.io.PrintWriter;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.UUID;
+
+import static com.aiassistant.cli.AssistantCli.formatError;
+import static com.aiassistant.cli.AssistantCli.paged;
+
+final class InteractiveChat {
+    @FunctionalInterface
+    interface Api {
+        JsonNode request(String path, JsonNode body, UUID key) throws IOException, InterruptedException;
+    }
+
+    private static final String HELP = """
+        Просто напишите сообщение и нажмите Enter. Для текста с начальным / используйте //.
+        /new [название]    Создать и выбрать диалог
+        /conversations     Показать диалоги, включая Telegram
+        /use номер|UUID    Выбрать диалог из списка или по ID
+        /history           Показать переписку
+        /tasks             Показать задачи текущего диалога
+        /status [№|UUID]   Проверить задачу и получить ответ (по умолчанию последнюю)
+        /reminders         Показать напоминания
+        /help              Показать команды
+        /exit              Выйти из чата""";
+
+    private final Api api;
+    private final BufferedReader input;
+    private final PrintWriter out;
+    private final List<UUID> conversations = new ArrayList<>();
+    private final List<UUID> tasks = new ArrayList<>();
+    private UUID selected;
+    private UUID lastTask;
+
+    InteractiveChat(Api api, BufferedReader input, PrintWriter out) {
+        this.api = api;
+        this.input = input;
+        this.out = out;
+    }
+
+    void run() throws IOException, InterruptedException {
+        out.println("Чат с ассистентом. Напишите сообщение или выберите диалог через /conversations.");
+        out.println("/help — команды    /exit — выход");
+        while (true) {
+            out.print("Вы > ");
+            out.flush();
+            String line = input.readLine();
+            if (line == null || line.strip().equals("/exit")) {
+                out.println("Чат закрыт.");
+                out.flush();
+                return;
+            }
+            if (line.isBlank()) continue;
+            try {
+                handle(line.strip());
+            } catch (CliFailure e) {
+                out.println("Ошибка: " + e.getMessage());
+            } catch (IOException e) {
+                out.println("Нет ответа от сервера. Проверьте запуск бэкенда и соединение.");
+            }
+        }
+    }
+
+    private void handle(String line) throws IOException, InterruptedException {
+        if (!line.startsWith("/") || line.startsWith("//")) {
+            send(line.startsWith("//") ? line.substring(1) : line);
+            return;
+        }
+        String[] parts = line.split("\\s+", 2);
+        String arg = parts.length == 1 ? "" : parts[1];
+        switch (parts[0]) {
+            case "/start", "/help" -> out.println(HELP);
+            case "/new" -> create(arg.isEmpty() ? "CLI" : arg);
+            case "/conversations" -> list("conversations", arg);
+            case "/tasks" -> list("tasks", arg);
+            case "/history" -> list("messages", arg);
+            case "/reminders" -> list("reminders", arg);
+            case "/use" -> {
+                UUID id = resolve(arg, conversations, "/conversations");
+                // Validate ownership before replacing the current selection.
+                api.request(paged("conversations/" + id + "/tasks", 0, 1), null, null);
+                select(id);
+            }
+            case "/status" -> {
+                UUID id = arg.isEmpty() ? lastTask : resolve(arg, tasks, "/tasks");
+                if (id == null) throw new CliFailure("Выберите задачу через /tasks или укажите её UUID.");
+                show(api.request("tasks/" + id, null, null));
+            }
+            default -> out.println("Неизвестная команда. Введите /help.");
+        }
+    }
+
+    private void create(String title) throws IOException, InterruptedException {
+        var data = JsonNodeFactory.instance.objectNode().put("title", title);
+        select(idOf(api.request("conversations", data, null)));
+    }
+
+    private void select(UUID id) {
+        selected = id;
+        lastTask = null;
+        tasks.clear();
+        out.println("Выбран диалог " + id);
+    }
+
+    private void send(String text) throws IOException, InterruptedException {
+        if (selected == null) create("CLI");
+        var data = JsonNodeFactory.instance.objectNode().put("text", text);
+        UUID key = UUID.randomUUID();
+        JsonNode task;
+        try {
+            task = api.request("conversations/" + selected + "/tasks", data, key);
+        } catch (IOException e) {
+            out.println("Проверьте /tasks перед повтором. Ключ отправки " + key);
+            throw e;
+        }
+        lastTask = idOf(task);
+        long start = System.nanoTime();
+        boolean announced = false;
+        while (pending(task)) {
+            if (!announced) {
+                out.println("Жду ответ…");
+                out.flush();
+                announced = true;
+            }
+            if (System.nanoTime() - start >= Duration.ofMinutes(1).toNanos()) {
+                out.println("Задача " + lastTask + " ещё выполняется. Проверьте её через /status.");
+                return;
+            }
+            Thread.sleep(1000);
+            task = api.request("tasks/" + lastTask, null, null);
+        }
+        show(task);
+    }
+
+    private static boolean pending(JsonNode task) {
+        String status = task.path("status").asText();
+        return status.equals("QUEUED") || status.equals("RUNNING");
+    }
+
+    private void show(JsonNode task) {
+        switch (task.path("status").asText()) {
+            case "SUCCEEDED" -> out.println("Ассистент > " + task.path("answer").asText());
+            case "FAILED" -> out.println("Ошибка задачи: " + formatError(task.path("error"), "Нет описания"));
+            case "QUEUED" -> out.println("Задача в очереди.");
+            case "RUNNING" -> out.println("Задача выполняется.");
+            default -> throw new CliFailure("Некорректный статус задачи.");
+        }
+    }
+
+    private void list(String kind, String arg) throws IOException, InterruptedException {
+        String path = kind;
+        String command = "/" + kind;
+        if (kind.equals("tasks") || kind.equals("messages")) {
+            if (selected == null) throw new CliFailure("Сначала выберите диалог через /use или /new.");
+            path = "conversations/" + selected + "/" + kind;
+            if (kind.equals("messages")) command = "/history";
+        }
+        int offset;
+        try {
+            offset = arg.isEmpty() ? 0 : Integer.parseUnsignedInt(arg);
+            if (offset < 0) throw new NumberFormatException();
+        } catch (NumberFormatException e) {
+            throw new CliFailure("Укажите смещение от нуля или введите " + command + " без аргументов.");
+        }
+        var page = api.request(paged(path, offset, 20), null, null);
+        var items = page.path("items");
+        if (!items.isArray()) throw new CliFailure("Сервер не вернул список.");
+        if (kind.equals("conversations")) conversations.clear();
+        if (kind.equals("tasks")) tasks.clear();
+        if (items.isEmpty()) out.println("Список пуст.");
+        for (var item : items) {
+            switch (kind) {
+                case "conversations" -> {
+                    UUID id = idOf(item);
+                    conversations.add(id);
+                    out.printf("%d. %s%s  %s%n", conversations.size(), id.equals(selected) ? "* " : "",
+                            item.path("title").asText(), id);
+                }
+                case "tasks" -> {
+                    UUID id = idOf(item);
+                    tasks.add(id);
+                    if (lastTask == null && offset == 0) lastTask = id;
+                    out.printf("%d. %s  %s  %s%n", tasks.size(), item.path("source").asText(),
+                            item.path("status").asText(), id);
+                }
+                case "messages" -> out.println(("USER".equals(item.path("role").asText())
+                        ? "Вы > " : "Ассистент > ") + item.path("content").asText());
+                case "reminders" -> out.printf("%s  %s  %s%n", item.path("status").asText(),
+                        item.path("nextAt").asText(""), item.path("text").asText());
+            }
+        }
+        if (!conversations.isEmpty() && kind.equals("conversations")) out.println("Выбрать диалог → /use 1");
+        if (!tasks.isEmpty() && kind.equals("tasks")) out.println("Открыть задачу → /status 1");
+        if (page.path("hasMore").asBoolean()) out.println("Дальше → " + command + " " + (offset + items.size()));
+    }
+
+    private static UUID resolve(String arg, List<UUID> choices, String command) {
+        try {
+            if (arg.length() == 36) return UUID.fromString(arg);
+            int index = Integer.parseInt(arg);
+            if (index >= 1 && index <= choices.size()) return choices.get(index - 1);
+        } catch (IllegalArgumentException ignored) {
+            // Show the same hint for malformed UUIDs and invalid menu numbers.
+        }
+        throw new CliFailure("Укажите UUID или номер из списка " + command + ".");
+    }
+
+    private static UUID idOf(JsonNode value) {
+        try {
+            return UUID.fromString(value.path("id").asText());
+        } catch (IllegalArgumentException e) {
+            throw new CliFailure("Сервер не вернул корректный ID.");
+        }
+    }
+}

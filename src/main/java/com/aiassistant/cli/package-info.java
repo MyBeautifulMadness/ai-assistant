@@ -1,2 +1,2 @@
-/** Owner 4: CLI client (D04). Implementation deliberately pending. */
+/** Interactive chat and one-shot commands for the assistant HTTP API. */
 package com.aiassistant.cli;

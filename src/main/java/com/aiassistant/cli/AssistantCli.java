@@ -9,20 +9,28 @@ import picocli.CommandLine.Option;
 import picocli.CommandLine.Parameters;
 import picocli.CommandLine.Spec;
 
+import java.io.BufferedReader;
 import java.io.IOException;
+import java.io.InputStreamReader;
+import java.io.Reader;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.time.Duration;
+import java.util.Properties;
 import java.util.UUID;
+import java.util.concurrent.Callable;
 
-@Command(name = "assistant", mixinStandardHelpOptions = true, description = "Submit and track tasks over the assistant API.")
-public final class AssistantCli implements Runnable {
+@Command(name = "assistant", mixinStandardHelpOptions = true, description = "Start a chat or run a single API command.")
+public final class AssistantCli implements Callable<Integer> {
     private final ObjectMapper json = new ObjectMapper();
     private final HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build();
     private final String token;
+    private final BufferedReader input;
 
     @Spec
     CommandSpec spec;
@@ -35,7 +43,13 @@ public final class AssistantCli implements Runnable {
     }
 
     AssistantCli(String token) {
+        this(token, System.console() == null ? new InputStreamReader(System.in, StandardCharsets.UTF_8)
+                : System.console().reader());
+    }
+
+    AssistantCli(String token, Reader input) {
         this.token = token;
+        this.input = new BufferedReader(input);
     }
 
     public static void main(String[] args) {
@@ -59,8 +73,34 @@ public final class AssistantCli implements Runnable {
     }
 
     @Override
-    public void run() {
-        spec.commandLine().usage(spec.commandLine().getOut());
+    public Integer call() throws IOException, InterruptedException {
+        return chat();
+    }
+
+    @Command(name = "chat", description = "Interactive chat. Type /help for commands.")
+    int chat() throws IOException, InterruptedException {
+        var chatToken = chatToken();
+        if (chatToken == null || chatToken.isBlank()) {
+            throw new CliFailure("Задайте CLI_TOKEN в окружении или в .env для локального чата.");
+        }
+        new InteractiveChat((path, body, key) -> request(path, body, key, chatToken),
+                input, spec.commandLine().getOut()).run();
+        return 0;
+    }
+
+    private String chatToken() throws IOException {
+        // A project token must never follow an arbitrary --url or ASSISTANT_URL.
+        if ((token == null || token.isBlank()) && URI.create("http://127.0.0.1:8080").equals(base)) {
+            var file = Path.of(".env");
+            if (Files.isRegularFile(file)) {
+                var settings = new Properties();
+                try (var reader = Files.newBufferedReader(file)) {
+                    settings.load(reader);
+                }
+                return settings.getProperty("CLI_TOKEN");
+            }
+        }
+        return token;
     }
 
     @Command(name = "create", description = "Create a conversation.")
@@ -130,6 +170,10 @@ public final class AssistantCli implements Runnable {
     }
 
     private JsonNode request(String path, JsonNode body, UUID key) throws IOException, InterruptedException {
+        return request(path, body, key, token);
+    }
+
+    private JsonNode request(String path, JsonNode body, UUID key, String token) throws IOException, InterruptedException {
         if (token == null || token.isBlank()) {
             throw new CliFailure("Set CLI_TOKEN in the environment.");
         }
@@ -174,15 +218,15 @@ public final class AssistantCli implements Runnable {
         return 0;
     }
 
-    private static String paged(String path, int offset, int limit) {
+    static String paged(String path, int offset, int limit) {
         return path + "?offset=" + offset + "&limit=" + limit;
     }
 
-    private static String formatError(JsonNode error, String fallback) {
+    static String formatError(JsonNode error, String fallback) {
         return error.isObject() ? error.path("code").asText("ERROR") + ": " + error.path("message").asText(fallback) : fallback;
     }
 
-    private static final class CliFailure extends RuntimeException {
+    static final class CliFailure extends RuntimeException {
         CliFailure(String message) { super(message); }
     }
 }
