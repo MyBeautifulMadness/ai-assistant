@@ -10,6 +10,7 @@ import com.aiassistant.contracts.task.Channel;
 import com.aiassistant.contracts.task.SubmitTaskRequest;
 import com.aiassistant.contracts.task.TaskService;
 import com.aiassistant.contracts.task.TaskView;
+import com.aiassistant.gateway.ModelInfoService;
 import com.aiassistant.interfaces.api.dto.ConversationView;
 import com.aiassistant.interfaces.api.dto.CreateConversationBody;
 import com.aiassistant.interfaces.api.dto.MessageView;
@@ -35,11 +36,18 @@ class AssistantController {
     private final ConversationService conversations;
     private final TaskService tasks;
     private final ReminderService reminders;
+    private final ModelInfoService models;
 
-    AssistantController(ConversationService conversations, TaskService tasks, ReminderService reminders) {
+    AssistantController(ConversationService conversations, TaskService tasks, ReminderService reminders, ModelInfoService models) {
         this.conversations = conversations;
         this.tasks = tasks;
         this.reminders = reminders;
+        this.models = models;
+    }
+
+    @GetMapping("/model")
+    ModelInfoService.Info model() {
+        return models.current();
     }
 
     @PostMapping("/conversations")

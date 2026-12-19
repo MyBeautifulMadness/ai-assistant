@@ -22,7 +22,7 @@ class DefaultContextManagerTest {
     private final LlmClient llm = mock(LlmClient.class);
     private final ObjectMapper json = new ObjectMapper();
     private final DefaultContextManager manager = new DefaultContextManager(history, mock(InstructionProvider.class),
-        llm, json, 80, 3);
+        llm, json, 80, 3, deadline -> "");
     private final UUID old = UUID.randomUUID();
     private final ExecutionContext ctx = new ExecutionContext(UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID(),
         "1".repeat(32), UUID.randomUUID(), ".", Instant.now().plusSeconds(60));

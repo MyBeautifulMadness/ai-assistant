@@ -30,6 +30,7 @@ final class InteractiveChat {
         /tasks             Показать задачи текущего диалога
         /status [№|UUID]   Проверить задачу и получить ответ (по умолчанию последнюю)
         /reminders         Показать напоминания
+        /model             Показать модель, способ подключения и эмбеддинги
         /help              Показать команды
         /exit              Выйти из чата""";
 
@@ -79,6 +80,7 @@ final class InteractiveChat {
         String arg = parts.length == 1 ? "" : parts[1];
         switch (parts[0]) {
             case "/start", "/help" -> out.println(HELP);
+            case "/model" -> out.println(api.request("model", null, null).path("text").asText("Нет данных о модели."));
             case "/new" -> create(arg.isEmpty() ? "CLI" : arg);
             case "/conversations" -> list("conversations", arg);
             case "/tasks" -> list("tasks", arg);

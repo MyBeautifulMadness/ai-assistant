@@ -8,6 +8,7 @@ import com.aiassistant.contracts.memory.ConversationService;
 import com.aiassistant.contracts.task.TaskService;
 import com.aiassistant.contracts.task.TaskStatus;
 import com.aiassistant.contracts.task.TaskView;
+import com.aiassistant.gateway.ModelInfoService;
 import com.fasterxml.jackson.databind.JsonNode;
 import jakarta.annotation.PreDestroy;
 import org.slf4j.Logger;
@@ -29,6 +30,7 @@ class TelegramBot {
     private static final PageRequest FIRST_PAGE = new PageRequest(0, 20);
     private static final String HELP = """
         Send a message to queue a task.
+        /model — показать модель, способ подключения и эмбеддинги
         /new [title] — create and select a conversation
         /conversations — list conversations
         /use <conversation-id> — select a conversation
@@ -40,18 +42,20 @@ class TelegramBot {
     private final ConversationService conversations;
     private final TaskService tasks;
     private final TelegramTasks telegram;
+    private final ModelInfoService models;
     private final UUID owner;
     private final long destination;
     private final Thread polling = Thread.ofVirtual().name("telegram-bot").unstarted(this::poll);
     private volatile boolean stopping;
 
     TelegramBot(TelegramClient client, OwnerIdentity identity, ConversationService conversations, TaskService tasks,
-            TelegramTasks telegram) {
+            TelegramTasks telegram, ModelInfoService models) {
         this.client = client;
         this.identity = identity;
         this.conversations = conversations;
         this.tasks = tasks;
         this.telegram = telegram;
+        this.models = models;
         owner = identity.telegramOwner();
         destination = identity.telegramDestination();
     }
@@ -163,6 +167,7 @@ class TelegramBot {
         String arg = parts.length == 2 ? parts[1] : "";
         return switch (parts[0]) {
             case "/start", "/help" -> HELP;
+            case "/model" -> models.current().getText();
             case "/new" -> "Selected " + conversationLine(telegram.create(owner, arg.isBlank() ? "Telegram" : arg));
             case "/use" -> "Selected " + conversationLine(telegram.select(owner, UUID.fromString(arg)));
             case "/conversations" -> conversations.list(owner, FIRST_PAGE).getItems().stream()

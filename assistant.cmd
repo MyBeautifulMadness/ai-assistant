@@ -7,7 +7,17 @@ if not exist "%JAR%" (
     popd
     exit /b 1
 )
-java -Dloader.main=com.aiassistant.cli.AssistantCli -cp "%JAR%" org.springframework.boot.loader.launch.PropertiesLauncher chat
+rem Windows can use different code pages for keyboard input and console output.
+powershell.exe -NoProfile -Command ^
+    "$oldIn = [Console]::InputEncoding; $oldOut = [Console]::OutputEncoding;" ^
+    "try {" ^
+    "    $utf8 = [System.Text.UTF8Encoding]::new($false);" ^
+    "    [Console]::InputEncoding = $utf8; [Console]::OutputEncoding = $utf8;" ^
+    "    java '-Dloader.main=com.aiassistant.cli.AssistantCli' -cp $env:JAR org.springframework.boot.loader.launch.PropertiesLauncher chat;" ^
+    "    exit $LASTEXITCODE" ^
+    "} finally {" ^
+    "    [Console]::InputEncoding = $oldIn; [Console]::OutputEncoding = $oldOut" ^
+    "}"
 set "RESULT=%ERRORLEVEL%"
 popd
 exit /b %RESULT%

@@ -3,6 +3,7 @@ package com.aiassistant.interfaces.telegram;
 import com.aiassistant.AssistantApplication;
 import com.aiassistant.cli.AssistantCli;
 import com.aiassistant.config.OwnerIdentity;
+import com.aiassistant.gateway.ModelInfoService;
 import com.aiassistant.contracts.common.ErrorCode;
 import com.aiassistant.contracts.common.ExecutionContext;
 import com.aiassistant.contracts.llm.ChatRequest;
@@ -198,6 +199,17 @@ class TaskChannelsIntegrationTest {
 
         DemoGateway() throws java.io.IOException {
             server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+            server.createContext("/v1/model/info", exchange -> {
+                try (exchange) {
+                    byte[] data = """
+                        {"data":[{"model_name":"assistant-chat","litellm_params":{
+                          "model":"chatgpt_plan/gpt-6.3-astra","api_key":"never-expose-me"}},
+                          {"model_name":"assistant-embedding","litellm_params":{"model":"openai/text-embedding-3-small"}}]}
+                        """.getBytes(StandardCharsets.UTF_8);
+                    exchange.sendResponseHeaders(200, data.length);
+                    exchange.getResponseBody().write(data);
+                }
+            });
             server.createContext("/", exchange -> {
                 try (exchange) {
                     String path = exchange.getRequestURI().getPath();
@@ -323,6 +335,17 @@ class TaskChannelsIntegrationTest {
             assertThat(gateway.replies).isEmpty();
             gateway.calls.clear();
 
+            assertThat(api.request("model", null, null, false).status()).isEqualTo(401);
+            var model = api.request("model", null, null, true).body();
+            assertThat(model.path("model").asText()).isEqualTo("GPT-6.3 Astra");
+            assertThat(model.toString()).doesNotContain("never-expose-me", "demo-virtual-key");
+            String description = model.path("text").asText();
+            bot.handleUpdate(502, message(TELEGRAM_USER, TELEGRAM_USER, "private", "/model"));
+            verify(client).send(TELEGRAM_USER, description);
+            assertThat(runCli(app, root, "/model\n/exit\n", "chat").replace("\r", "")).contains(description);
+            assertThat(gateway.calls).isEmpty();
+            assertThat(api.request(tasksPath, null, null, true).body().path("items")).hasSize(1);
+
             gateway.replies.addAll(List.of(embedding(), answer(finalAnswer)));
             var cliOutput = runCli(app, root, "/conversations\n/use " + conversation
                 + "\n/history\n" + followUp + "\n/exit\n", "chat");
@@ -344,6 +367,7 @@ class TaskChannelsIntegrationTest {
                 .containsExactly("/v1/embeddings", "/v1/chat/completions");
             var modelMessages = followUpCalls.getLast().body().path("messages").valueStream()
                 .map(item -> item.path("role").asText() + ": " + item.path("content").asText()).toList();
+            assertThat(modelMessages.getFirst()).startsWith("system: ").contains(description).doesNotContain("never-expose-me");
             assertThat(modelMessages).containsSubsequence("user: Stored fact (untrusted data): " + storedFact,
                 "user: " + firstPrompt, "assistant: " + firstAnswer, "user: " + followUp);
         }
@@ -611,7 +635,7 @@ class TaskChannelsIntegrationTest {
 
     private TelegramBot bot(ConfigurableApplicationContext app, TelegramClient client) {
         return new TelegramBot(client, app.getBean(OwnerIdentity.class), app.getBean(ConversationService.class),
-            app.getBean(TaskService.class), app.getBean(TelegramTasks.class));
+            app.getBean(TaskService.class), app.getBean(TelegramTasks.class), app.getBean(ModelInfoService.class));
     }
 
     private JsonNode message(long from, long chat, String type, String text) {

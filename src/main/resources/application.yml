@@ -36,6 +36,7 @@ assistant:
     base-url: ${LLM_BASE_URL:http://127.0.0.1:4000}
     api-key: ${LITELLM_API_KEY:}
     chat-model: ${CHAT_MODEL:assistant-chat}
+    chatgpt-plan-label: ${CHATGPT_PLAN_LABEL:}
     embedding-model: ${EMBEDDING_MODEL:assistant-embedding}
     embedding-dimensions: ${EMBEDDING_DIMENSIONS:1536}
     window-tokens: ${CONTEXT_WINDOW_TOKENS:16384}

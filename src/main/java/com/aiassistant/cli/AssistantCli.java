@@ -103,6 +103,11 @@ public final class AssistantCli implements Callable<Integer> {
         return token;
     }
 
+    @Command(name = "model", description = "Show the configured chat and embedding models.")
+    int model() throws IOException, InterruptedException {
+        return print(request("model", null, null));
+    }
+
     @Command(name = "create", description = "Create a conversation.")
     int create(@Parameters(paramLabel = "TITLE") String title) throws IOException, InterruptedException {
         return print(request("conversations", json.createObjectNode().put("title", title), null));

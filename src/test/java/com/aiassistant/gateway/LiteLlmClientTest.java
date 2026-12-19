@@ -51,6 +51,54 @@ class LiteLlmClientTest {
     }
 
     @Test
+    void reportsOnlySelectedDeploymentsAndLabelsTheConfiguredPlan() throws Exception {
+        reply("/v1/model/info", 200, """
+            {"data":[
+              {"model_name":"unused","litellm_params":{"model":"openai/gpt-4o-mini"}},
+              {"model_name":"chat","litellm_params":{"model":"chatgpt_plan/gpt-6.3-astra","api_key":"private"}},
+              {"model_name":"memory","litellm_params":{"model":"hosted_vllm/assistant-embedding-qwen3:4b-local"}}
+            ]}
+            """);
+        var service = new ModelInfoService(client, "chat", "memory", "Plus");
+        var info = service.current();
+        assertEquals("Bearer test-key", authorization.get());
+        assertEquals("GPT-6.3 Astra", info.model());
+        assertEquals("OpenAI", info.provider());
+        assertEquals("Подписка ChatGPT Plus (по настройке)", info.authentication());
+        assertEquals("Qwen3 Embedding 4B (локально)", info.embedding());
+        assertFalse(json.writeValueAsString(info).contains("private"));
+        assertEquals("Подписка ChatGPT", new ModelInfoService(client, "chat", "memory", "").current().authentication());
+    }
+
+    @Test
+    void distinguishesLocalAndApiRoutesAndDoesNotGuessMixedPools() {
+        reply("/v1/model/info", 200, """
+            {"data":[
+              {"model_name":"local","litellm_params":{"model":"openai/qwen3:4b-instruct-2507-q4_K_M"}},
+              {"model_name":"cloud","litellm_params":{"model":"openai/gpt-4o-mini"}},
+              {"model_name":"memory","litellm_params":{"model":"openai/text-embedding-3-small"}},
+              {"model_name":"mixed","litellm_params":{"model":"openai/gpt-4o-mini"}},
+              {"model_name":"mixed","litellm_params":{"model":"chatgpt_plan/gpt-6.3-astra"}}
+            ]}
+            """);
+        var local = new ModelInfoService(client, "local", "memory", "Plus").current();
+        assertEquals("Ollama", local.provider());
+        assertFalse(local.getText().contains("Plus"));
+        var cloud = new ModelInfoService(client, "cloud", "memory", "Plus").current();
+        assertEquals("API-ключ", cloud.authentication());
+        assertEquals("text-embedding-3-small", cloud.embedding());
+        assertEquals("не определена через LiteLLM", new ModelInfoService(client, "mixed", "memory", "").current().model());
+    }
+
+    @Test
+    void metadataFailureDoesNotLeakDetailsOrDisableChat() {
+        reply("/v1/model/info", 403, "{\"error\":\"private\"}");
+        var service = new ModelInfoService(client, "chat", "memory", "Plus");
+        assertEquals("не определена через LiteLLM", service.current().model());
+        assertFalse(service.instruction(Instant.now().plusSeconds(5)).contains("private"));
+    }
+
+    @Test
     void readsTextAndUsageWithoutSendingToolDefinitions() {
         reply("/v1/chat/completions", 200, """
                 {"model":"provider-model","choices":[{"finish_reason":"stop",

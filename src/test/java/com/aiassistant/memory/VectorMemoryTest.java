@@ -88,7 +88,7 @@ class VectorMemoryTest {
 
     private void verifyAgentContinuation(JdbcTemplate db, ObjectMapper json, LlmClient llm, JdbcMemoryService memory,
             ExecutionContext cli, DefaultToolRegistry registry) {
-        var manager = new DefaultContextManager(memory, mock(InstructionProvider.class), llm, json, 80, 3);
+        var manager = new DefaultContextManager(memory, mock(InstructionProvider.class), llm, json, 80, 3, deadline -> "");
         var agent = new DefaultAgent(llm, manager, registry, new DefaultToolExecutor(registry, json),
             json, "test", 8192, 1024, 3);
         var answer = new ChatResponse(new Message(Role.ASSISTANT, "reply", List.of(), null), FinishReason.STOP, null, "test");

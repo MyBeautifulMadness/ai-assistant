@@ -29,6 +29,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
+import java.io.IOException;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -75,6 +76,26 @@ public class LiteLlmClient implements LlmClient {
         if (dimensions < 1) {
             throw new IllegalArgumentException("Invalid embedding dimensions");
         }
+    }
+
+    // Only the gateway layer may read deployment settings. Never expose the raw response to clients.
+    JsonNode deployments(Duration timeout) {
+        if (timeout.isNegative() || timeout.isZero()) return MissingNode.getInstance();
+        var request = HttpRequest.newBuilder(URI.create(baseUrl + "/v1/model/info"))
+                .timeout(timeout).header("Accept", "application/json");
+        if (!apiKey.isBlank()) request.header("Authorization", "Bearer " + apiKey);
+        try {
+            var response = http.send(request.build(), HttpResponse.BodyHandlers.ofString());
+            if (response.statusCode() == 200) {
+                var payload = json.readTree(response.body());
+                if (payload != null && payload.path("data").isArray()) return payload.path("data");
+            }
+        } catch (IOException ignored) {
+            // Metadata access is optional. A failed lookup must not block chat.
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+        }
+        return MissingNode.getInstance();
     }
 
     @Override
