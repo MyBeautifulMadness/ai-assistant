@@ -1,0 +1,28 @@
+model_list:
+  - model_name: assistant-chat
+    litellm_params:
+      model: chatgpt_plan/gpt-6.3-astra
+      # Subscription usage is limited by ChatGPT, not billed to an API key.
+      input_cost_per_token: 0.0
+      output_cost_per_token: 0.0
+  - model_name: assistant-embedding-local
+    litellm_params:
+      model: hosted_vllm/assistant-embedding-qwen3:4b-local
+      api_base: http://ollama:11434/v1
+      api_key: ollama
+      dimensions: 1536
+      input_cost_per_token: 0.0
+      output_cost_per_token: 0.0
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY
+  database_url: os.environ/DATABASE_URL
+  fail_closed_budget_enforcement: true
+litellm_settings:
+  custom_provider_map:
+    - provider: chatgpt_plan
+      custom_handler: plan_provider.provider
+  num_retries: 0
+  drop_params: false
+  set_verbose: false
+  turn_off_message_logging: true
+  global_disable_no_log_param: true

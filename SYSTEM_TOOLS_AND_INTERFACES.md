@@ -141,6 +141,40 @@ docker compose --profile llm --profile observability up -d litellm jaeger
 
 Векторная память новых задач использует локальные embeddings из 1536 чисел. Факты, сохранённые через другую embedding-модель, остаются в БД и доступны при использовании той модели. [Ollama в Docker](https://docs.ollama.com/docker) · [Совместимость Ollama с API OpenAI](https://docs.ollama.com/api/openai-compatibility)
 
+### GPT-6.3 Astra через подписку ChatGPT на личном ПК
+
+Профиль рассчитан на одного владельца. Подготовьте локальный профиль из раздела выше, включая виртуальный ключ LiteLLM и модель эмбеддингов. В Windows в корневом `.env` задайте следующие значения.
+
+```dotenv
+COMPOSE_FILE=docker-compose.yml;docker-compose.local-model.yml;docker-compose.astra.yml
+CHAT_MODEL=assistant-chat
+EMBEDDING_MODEL=assistant-embedding-local
+```
+
+Для первого входа запустите в корне проекта команду и оставьте терминал открытым.
+
+```powershell
+docker compose run --rm --service-ports chatgpt-login
+```
+
+В течение 10 минут откройте [Continue with ChatGPT](http://127.0.0.1:17455/login) на этом ПК. На сайте OpenAI выберите аккаунт и разрешите AI Assistant использовать лимит подписки. Дождитесь списка моделей в терминале. Проверьте наличие `gpt-6.3-astra`. Если модель недоступна, вернитесь к профилю Qwen по инструкции ниже.
+
+Далее при обычном запуске достаточно поднять зависимости и запустить Java-приложение с тем же `.env`.
+
+```powershell
+docker compose --profile llm up -d postgres litellm
+```
+
+LiteLLM направляет `assistant-chat` в `chatgpt_plan/gpt-6.3-astra`. Модель получает контекст задачи, включая выбранные фрагменты памяти и результаты инструментов. Java исполняет инструменты локально. PostgreSQL и эмбеддинги Qwen остаются на ПК. Сеанс OAuth хранится отдельно в томе Docker `chatgpt-session` с правами доступа владельца. Не передавайте этот том другим людям. Отдельный ключ OpenAI для чата не нужен.
+
+LiteLLM учитывает токены. Стоимость API в отчёте равна нулю, расход подписки смотрите в [настройках ChatGPT](https://chatgpt.com/settings/usage). Профиль использует [потоковый Responses API](https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations). Лимит длины ответа проверяется после генерации. Агент получает команды инструментов только после завершения ответа. При исчерпании лимита автоматического перехода на платный API или другую модель нет.
+
+- Проверить доступные модели можно командой `docker compose run --rm chatgpt-login models`.
+- Для повторной авторизации повторите команду первого входа. Для выхода выполните `docker compose run --rm chatgpt-login logout` до удаления профиля из `.env`.
+- Для возврата на Qwen уберите `;docker-compose.astra.yml` из `COMPOSE_FILE` и выполните `docker compose --profile llm up -d litellm`. Понадобится локальная чат-модель из раздела выше.
+
+Проверка с реальной моделью расходует лимит текущего профиля. Задайте в терминале `LITELLM_API_KEY` из локального окружения, включите `$env:RUN_CHAT_GATEWAY_SMOKE='true'` и выполните `mvn "-Dtest=DockerSandboxSmokeTest#liveAgentReadsRandomValueFromIsolatedWorkspace" test`. Агент должен вернуть случайное значение из временного файла через `read_file`.
+
 ### Трассировка и расходы (A07)
 
 Для просмотра трасс в Docker Compose добавить в локальный `.env`:

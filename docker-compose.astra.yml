@@ -1,0 +1,21 @@
+# Add after docker-compose.local-model.yml. Only the interactive login publishes a callback.
+services:
+  chatgpt-login:
+    profiles: [login]
+    image: ghcr.io/berriai/litellm@sha256:2a7674629d3fe9307c7906a2d72488de6a875e27228fbe0332756753ec4d24b2
+    user: "0:0"
+    entrypoint: ["python", "-Bu", "/app/plan_auth.py"]
+    command: ["login"]
+    ports:
+      - "127.0.0.1:17455:17455"
+    volumes:
+      - ./infra/litellm/plan_auth.py:/app/plan_auth.py:ro
+      - chatgpt-session:/session
+  litellm:
+    volumes:
+      - ./infra/litellm/config.astra.yaml:/app/config.yaml:ro
+      - ./infra/litellm/plan_auth.py:/app/plan_auth.py:ro
+      - ./infra/litellm/plan_provider.py:/app/plan_provider.py:ro
+      - chatgpt-session:/session
+volumes:
+  chatgpt-session:

@@ -16,6 +16,7 @@ import com.aiassistant.contracts.system.Platform;
 import com.aiassistant.contracts.system.ShellType;
 import com.aiassistant.contracts.tool.ToolDefinition;
 import com.aiassistant.contracts.tool.ToolStatus;
+import com.aiassistant.gateway.LiteLlmClient;
 import com.aiassistant.support.ContractFakes;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
@@ -212,6 +213,32 @@ class DockerSandboxSmokeTest {
             assertThat(json.readTree(history.get(9).getContent()).at("/data/stdout").asText())
                 .isEqualTo("/workspace/project files");
             assertThat(Files.readString(workDir.resolve("result.txt"))).isEqualTo("тест");
+        }
+    }
+
+    @Test
+    @EnabledIfEnvironmentVariable(named = "RUN_CHAT_GATEWAY_SMOKE", matches = "true")
+    void liveAgentReadsRandomValueFromIsolatedWorkspace() throws Exception {
+        var execution = newExecution(".");
+        String value = UUID.randomUUID().toString();
+        Files.writeString(createWorkingDirectory(execution).resolve("demo.txt"), value);
+        String prompt = "Вызови read_file для demo.txt. Верни только содержимое файла.";
+        try (var app = workspaceTools(false)) {
+            var json = app.getBean(ObjectMapper.class);
+            var llm = new LiteLlmClient(json, "http://127.0.0.1:4000", System.getenv("LITELLM_API_KEY"), 1536);
+            var history = new ArrayList<>(List.of(new Message(Role.USER, prompt, List.of(), null)));
+            var context = ContractFakes.context(history);
+            doAnswer(invocation -> {
+                history.add(invocation.getArgument(0));
+                return null;
+            }).when(context).append(any(), anyInt(), same(execution));
+            var agent = new DefaultAgent(llm, context, app.getBean(DefaultToolRegistry.class),
+                app.getBean(DefaultToolExecutor.class), json, "assistant-chat", 16384, 1024, 3);
+
+            var result = agent.run(new AgentRequest(execution, prompt));
+
+            assertThat(history.get(1).getToolCalls()).extracting(ToolCall::getName).contains("read_file");
+            assertThat(result.getAnswer().strip()).isEqualTo(value);
         }
     }
 
