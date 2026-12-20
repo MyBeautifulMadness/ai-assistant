@@ -13,7 +13,7 @@ final class ToolArgumentsSchema {
     private static final Map<String, Set<String>> TYPE_KEYWORDS = Map.of(
             "object", Set.of("properties", "required", "additionalProperties"),
             "array", Set.of("items"),
-            "string", Set.of(),
+            "string", Set.of("enum"),
             "integer", Set.of("minimum", "maximum"),
             "number", Set.of("minimum", "maximum"),
             "boolean", Set.of(),
@@ -40,6 +40,14 @@ final class ToolArgumentsSchema {
                 case "description", "title" -> {
                     if (!field.getValue().isTextual()) {
                         throw invalidSchema();
+                    }
+                }
+                case "enum" -> {
+                    var values = field.getValue();
+                    if (!keywords.contains("enum") || !values.isArray() || values.isEmpty()) throw invalidSchema();
+                    Set<String> seen = new HashSet<>();
+                    for (var value : values) {
+                        if (!value.isTextual() || !seen.add(value.textValue())) throw invalidSchema();
                     }
                 }
                 case "minimum", "maximum" -> {
@@ -98,7 +106,8 @@ final class ToolArgumentsSchema {
         return switch (schema.path("type").asText()) {
             case "object" -> value.isObject() && acceptsObject(schema, value);
             case "array" -> value.isArray() && acceptsItems(schema.path("items"), value);
-            case "string" -> value.isTextual();
+            case "string" -> value.isTextual() && (!schema.has("enum")
+                    || schema.path("enum").valueStream().anyMatch(value::equals));
             case "integer" -> value.isNumber() && value.decimalValue().stripTrailingZeros().scale() <= 0
                     && acceptsBounds(schema, value);
             case "number" -> value.isNumber() && acceptsBounds(schema, value);

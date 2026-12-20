@@ -244,6 +244,42 @@ class TaskChannelsIntegrationTest {
     }
 
     @Test
+    @EnabledIfEnvironmentVariable(named = "RUN_GITHUB_MCP_TEST", matches = "true")
+    void exposesGitHubMcpToolsToBothChannelsWithoutSendingCredentialsToTheModel(@TempDir Path root) throws Exception {
+        prepareDatabase();
+        Files.createDirectories(root.resolve(owner.toString()).resolve(workspace.toString()));
+        try (var gateway = new DemoGateway();
+             var app = launch(new SpringApplicationBuilder(AssistantApplication.class), true, false,
+                 "--assistant.sandbox.workspace-root=" + root,
+                 "--assistant.llm.base-url=" + gateway.baseUrl(),
+                 "--assistant.llm.api-key=demo-virtual-key",
+                 "--GITHUB_MCP_TOKEN=offline-discovery-only")) {
+            gateway.replies.addAll(List.of(embedding(), answer("CLI ready"), embedding(), answer("Telegram ready")));
+            assertThat(runCli(app, root, "/new GitHub MCP\nList the available tools\n/exit\n", "chat"))
+                .contains("CLI ready");
+            var client = mock(TelegramClient.class);
+            var bot = bot(app, client);
+            when(client.sendWaiting(TELEGRAM_USER)).thenReturn(17L);
+            bot.handleUpdate(701, message(TELEGRAM_USER, TELEGRAM_USER, "private", "/use 1"));
+            bot.handleUpdate(702, message(TELEGRAM_USER, TELEGRAM_USER, "private", "List available GitHub MCP tools"));
+            var api = api(app);
+            var task = api.request("conversations/1/tasks", null, null, true).body().at("/items/0");
+            assertThat(task.path("source").asText()).isEqualTo("TELEGRAM");
+            assertThat(awaitTerminal(api, UUID.fromString(task.path("id").asText())).path("answer").asText())
+                .isEqualTo("Telegram ready");
+            bot.deliverResults();
+            verify(client).deliver(TELEGRAM_USER, 17L, "Telegram ready");
+            var chats = gateway.calls.stream().filter(c -> c.path().equals("/v1/chat/completions")).toList();
+            assertThat(chats).hasSize(2).allSatisfy(call -> {
+                assertThat(call.body().toString()).doesNotContain("offline-discovery-only", "GITHUB_PERSONAL_ACCESS_TOKEN");
+                assertThat(call.body().path("tools").valueStream().map(tool -> tool.at("/function/name").asText())
+                    .filter(name -> name.startsWith("mcp_github_"))).containsExactlyInAnyOrder(
+                        "mcp_github_list_branches", "mcp_github_list_commits", "mcp_github_get_latest_release");
+            });
+        }
+    }
+
+    @Test
     void runsQueuedTaskThroughProductionAgentWithNativeAndMcpTools(@TempDir Path root) throws Exception {
         prepareDatabase();
         Path directory = Files.createDirectories(root.resolve(owner.toString()).resolve(workspace.toString()));

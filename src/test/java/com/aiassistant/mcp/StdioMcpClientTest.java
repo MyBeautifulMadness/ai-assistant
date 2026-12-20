@@ -17,6 +17,7 @@ import com.aiassistant.contracts.mcp.McpToolDefinition;
 import com.aiassistant.contracts.tool.ToolExecutionContext;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 
 import java.nio.file.Path;
 import java.time.Duration;
@@ -96,11 +97,100 @@ class StdioMcpClientTest {
             .withBean(com.aiassistant.contracts.tool.ToolRegistry.class, () -> new com.aiassistant.agent.DefaultToolRegistry(List.of()))
             .withBean(ObjectMapper.class, () -> json).withUserConfiguration(McpConfiguration.class);
         runner.run(app -> assertThat(app).doesNotHaveBean(McpClient.class));
+        runner.withPropertyValues("GITHUB_MCP_TOKEN=").run(app -> assertThat(app).doesNotHaveBean(McpClient.class));
         runner.withPropertyValues("assistant.mcp.server-id=test", "assistant.mcp.command[0]=missing-mcp-" + UUID.randomUUID(),
             "assistant.mcp.timeout=2s").run(app -> {
                 assertThat(app).hasSingleBean(McpClient.class);
                 assertCode(app.getBean(McpClient.class)::initialize, ErrorCode.MCP_UNAVAILABLE);
             });
+    }
+
+    @Test
+    @EnabledIfEnvironmentVariable(named = "RUN_GITHUB_MCP_TEST", matches = "true")
+    void discoversOnlySelectedReadOnlyToolsFromOfficialDockerImage() {
+        new org.springframework.boot.test.context.runner.ApplicationContextRunner()
+            .withBean(com.aiassistant.contracts.tool.ToolRegistry.class, () -> new DefaultToolRegistry(List.of()))
+            .withBean(ObjectMapper.class, () -> json).withUserConfiguration(McpConfiguration.class)
+            .withPropertyValues("GITHUB_MCP_TOKEN=offline-discovery-only")
+            .run(app -> {
+                var registry = app.getBean(com.aiassistant.contracts.tool.ToolRegistry.class);
+                var execution = context(Instant.now().plusSeconds(10)).getExecution();
+                var definitions = registry.definitions(execution);
+                assertThat(definitions).extracting(ToolDefinition::getName).containsExactlyInAnyOrder(
+                    "mcp_github_list_branches", "mcp_github_list_commits", "mcp_github_get_latest_release");
+                for (var definition : definitions) {
+                    assertThat(definition.getParameters().toString()).doesNotContain("x-mcp-header", "offline-discovery-only");
+                }
+            });
+    }
+
+    @Test
+    void validatesGitHubFieldsAndRemovesOnlyTransportAnnotations() throws Exception {
+        var client = mock(McpClient.class);
+        var schema = json.readTree("""
+            {"type":"object","properties":{
+                "owner":{"type":"string","x-mcp-header":"owner"},
+                "fields":{"type":"array","items":{"type":"string","enum":["sha","html_url"]}}
+            },"required":["owner"]}
+            """);
+        var registry = new DefaultToolRegistry(List.of());
+        var remote = new McpToolDefinition("list_commits", "Commits", schema);
+        registry.register(new McpToolAdapter(client, "mcp_github_list_commits", remote));
+        var ctx = context(Instant.now().plusSeconds(10)).getExecution();
+        assertThat(registry.definitions(ctx).getFirst().getParameters().toString()).doesNotContain("x-mcp-header");
+        assertThat(remote.getInputSchema().at("/properties/owner/x-mcp-header").asText()).isEqualTo("owner");
+        var executor = new DefaultToolExecutor(registry, json);
+        var invalid = new ToolCall("bad", "mcp_github_list_commits", """
+            {"owner":"example","fields":["invalid"]}
+            """);
+        assertThat(executor.execute(invalid, ctx).getError().getCode()).isEqualTo(ErrorCode.INVALID_ARGUMENT);
+        verifyNoInteractions(client);
+        var valid = new ToolCall("ok", "mcp_github_list_commits", """
+            {"owner":"example","fields":["sha"]}
+            """);
+        when(client.callTool(eq("list_commits"), any(), any())).thenReturn(new McpCallResult(json.createArrayNode(), null, false));
+        assertThat(executor.execute(valid, ctx).getError()).isNull();
+        verify(client).callTool(eq("list_commits"), eq(json.readTree(valid.getArguments())), any());
+    }
+
+    @Test
+    void largeGitHubResponsesKeepReleaseAndCommitIdentifiersWithinTheLimit() throws Exception {
+        var client = mock(McpClient.class);
+        var ctx = context(Instant.now().plusSeconds(10));
+        var schema = json.createObjectNode().put("type", "object");
+        var release = json.createObjectNode().put("tag_name", "v2.4.1").put("html_url", "https://example.org/release");
+        release.putArray("assets").add("large".repeat(5000));
+        var commits = json.createArrayNode();
+        for (int i = 0; i < 50; i++) commits.addObject().put("sha", "commit-" + i).put("body", "x".repeat(500));
+        var branches = json.createArrayNode();
+        branches.addObject().put("name", "main").put("details", "large".repeat(5000));
+        for (var name : List.of("get_latest_release", "list_commits", "list_branches")) {
+            var source = switch (name) {
+                case "get_latest_release" -> release;
+                case "list_commits" -> commits;
+                default -> branches;
+            };
+            var blocks = json.createArrayNode();
+            blocks.addObject().put("type", "text").put("text", source.toString());
+            when(client.callTool(eq(name), any(), any())).thenReturn(new McpCallResult(blocks, null, false));
+            var tool = new McpToolAdapter(client, "mcp_github_" + name, new McpToolDefinition(name, name, schema));
+            var result = tool.execute(json.createObjectNode(), ctx);
+            assertThat(result.isTruncated()).isTrue();
+            assertThat(json.writeValueAsBytes(result.getData()).length).isLessThanOrEqualTo(16 * 1024);
+            var compact = json.readTree(result.getData().at("/content/0/text").asText());
+            switch (name) {
+                case "get_latest_release" -> {
+                    assertThat(compact.path("tag_name").asText()).isEqualTo("v2.4.1");
+                    assertThat(compact.path("html_url").asText()).isEqualTo("https://example.org/release");
+                    assertThat(compact.has("assets")).isFalse();
+                }
+                case "list_commits" -> {
+                    assertThat(compact).hasSize(20);
+                    assertThat(compact.at("/0/sha").asText()).isEqualTo("commit-0");
+                }
+                default -> assertThat(compact.at("/0/name").asText()).isEqualTo("main");
+            }
+        }
     }
 
     @Test

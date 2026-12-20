@@ -24,6 +24,7 @@ public final class StdioMcpClient implements McpClient {
     private final ObjectMapper json;
     private final String serverId;
     private final List<String> command;
+    private final Map<String, String> environment;
     private final Duration timeout;
     private final ExecutorService io = Executors.newSingleThreadExecutor(Thread.ofVirtual().factory());
     private volatile boolean closed;
@@ -34,12 +35,29 @@ public final class StdioMcpClient implements McpClient {
     private long sequence;
 
     public StdioMcpClient(ObjectMapper json, String serverId, List<String> command, Duration timeout) {
+        this(json, serverId, command, timeout, Map.of());
+    }
+
+    static StdioMcpClient github(ObjectMapper json, String token, Duration timeout) {
+        if (token.isBlank()) throw new IllegalArgumentException("GitHub MCP token is missing");
+        // GitHub MCP Server v2.4.1. Pass the secret only to this pinned image, never on the command line.
+        return new StdioMcpClient(json, "github", List.of(
+            "docker", "run", "--rm", "-i", "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges",
+            "-e", "GITHUB_PERSONAL_ACCESS_TOKEN",
+            "ghcr.io/github/github-mcp-server@sha256:7eae7f2c66ead4304e5695676cdcb17469fbf3eaa557c1fcb664adb934af7bf6",
+            "stdio", "--read-only", "--tools", "list_branches,list_commits,get_latest_release"),
+            timeout, Map.of("GITHUB_PERSONAL_ACCESS_TOKEN", token.strip()));
+    }
+
+    private StdioMcpClient(ObjectMapper json, String serverId, List<String> command, Duration timeout,
+            Map<String, String> environment) {
         if (serverId.isBlank() || command.isEmpty() || command.getFirst().isBlank()
                 || timeout.isNegative() || timeout.isZero()) throw new IllegalArgumentException("Invalid MCP settings");
         this.json = json.copy().enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
             .enable(DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY).disable(SerializationFeature.INDENT_OUTPUT);
         this.serverId = serverId;
         this.command = List.copyOf(command);
+        this.environment = environment;
         this.timeout = timeout;
     }
 
@@ -73,6 +91,7 @@ public final class StdioMcpClient implements McpClient {
         var env = builder.environment();
         env.keySet().removeIf(k -> !allowed
             .contains(k.toUpperCase(Locale.ROOT)));
+        env.putAll(environment);
         process = builder.start();
         input = new BufferedInputStream(process.getInputStream());
         output = process.getOutputStream();
