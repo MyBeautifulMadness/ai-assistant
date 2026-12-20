@@ -38,7 +38,7 @@ class AssistantCliTest {
 
     @Test
     void defaultCommandKeepsConversationAndShowsAnswersWithoutJson() {
-        var dialog = UUID.randomUUID();
+        var dialog = 14;
         var task = UUID.randomUUID();
         var keys = new CopyOnWriteArrayList<String>();
         var texts = new CopyOnWriteArrayList<String>();
@@ -46,7 +46,7 @@ class AssistantCliTest {
         var mapper = new ObjectMapper();
         server.createContext("/api/v1/conversations", exchange -> {
             created.add(mapper.readTree(exchange.getRequestBody()).path("title").asText());
-            reply(exchange, 201, "{\"id\":\"" + dialog + "\"}");
+            reply(exchange, 201, "{\"number\":14,\"title\":\"CLI\"}");
         });
         server.createContext("/api/v1/conversations/" + dialog + "/tasks", exchange -> {
             keys.add(exchange.getRequestHeaders().getFirst("Idempotency-Key"));
@@ -67,14 +67,16 @@ class AssistantCliTest {
 
     @Test
     void chatUsesStableMenuNumbersAndSurvivesInvalidCommandsAndApiErrors() {
-        var dialog = UUID.randomUUID();
+        var dialog = 17;
         var task = UUID.randomUUID();
         var paths = new CopyOnWriteArrayList<String>();
         server.createContext("/api/v1/", exchange -> {
             String path = exchange.getRequestURI().getPath().substring("/api/v1/".length());
             paths.add(path);
             if (path.equals("conversations")) {
-                reply(exchange, 200, "{\"items\":[{\"id\":\"" + dialog + "\",\"title\":\"Тест Telegram\"}]}");
+                reply(exchange, 200, "{\"items\":[{\"number\":17,\"title\":\"Тест Telegram\"}]}");
+            } else if (path.equals("conversations/17")) {
+                reply(exchange, 200, "{\"number\":17,\"title\":\"Тест Telegram\"}");
             } else if (path.equals("conversations/" + dialog + "/tasks")) {
                 reply(exchange, 200, "{\"items\":[{\"id\":\"" + task + "\",\"source\":\"TELEGRAM\",\"status\":\"FAILED\"}]}");
             } else if (path.equals("tasks/" + task)) {
@@ -85,17 +87,17 @@ class AssistantCliTest {
                 reply(exchange, 404, "{\"error\":{\"code\":\"NOT_FOUND\",\"message\":\"Нет диалога\"}}");
             }
         });
-        String input = "/start\n/typo\n/use 2\n/conversations\n/use 1\n/use " + UUID.randomUUID()
+        String input = "/start\n/typo\n/use 2\n/conversations\n/use 17\n/use " + UUID.randomUUID()
             + "\n/tasks\n/status 1\n/reminders\n";
         assertThat(chat(input, "chat")).isZero();
         assertThat(paths).hasSize(6);
         assertThat(stdout.toString()).contains("Неизвестная команда", "Тест Telegram",
-            "Выбран диалог " + dialog, "Нет диалога", "TELEGRAM", "INTERRUPTED", "Защита", "Чат закрыт");
+            "Выбран диалог №17", "Укажите номер диалога", "Нет диалога", "TELEGRAM", "INTERRUPTED", "Защита", "Чат закрыт");
     }
 
     @Test
     void keepsSingleCommandSubmitAndWaitForScripts() {
-        var dialog = UUID.randomUUID();
+        var dialog = "42";
         var task = UUID.randomUUID();
         server.createContext("/api/v1/conversations/" + dialog + "/tasks", exchange ->
             reply(exchange, 202, "{\"id\":\"" + task + "\",\"status\":\"QUEUED\"}"));

@@ -9,7 +9,7 @@ import com.aiassistant.contracts.reminder.ReminderService;
 import com.aiassistant.contracts.task.Channel;
 import com.aiassistant.contracts.task.SubmitTaskRequest;
 import com.aiassistant.contracts.task.TaskService;
-import com.aiassistant.contracts.task.TaskView;
+import com.aiassistant.interfaces.api.dto.TaskResponse;
 import com.aiassistant.gateway.ModelInfoService;
 import com.aiassistant.interfaces.api.dto.ConversationView;
 import com.aiassistant.interfaces.api.dto.CreateConversationBody;
@@ -62,30 +62,53 @@ class AssistantController {
         return map(conversations.list(owner, new PageRequest(offset, limit)), AssistantController::view);
     }
 
-    @GetMapping("/conversations/{id}/messages")
-    Page<MessageView> messages(@AuthenticationPrincipal UUID owner, @PathVariable UUID id,
+    @GetMapping("/conversations/{number}")
+    ConversationView conversation(@AuthenticationPrincipal UUID owner, @PathVariable long number) {
+        return view(conversations.byNumber(owner, number));
+    }
+
+    @PostMapping("/conversations/{number}/rename")
+    ConversationView rename(@AuthenticationPrincipal UUID owner, @PathVariable long number,
+            @RequestBody CreateConversationBody body) {
+        return view(conversations.rename(owner, number, body.getTitle()));
+    }
+
+    @PostMapping("/conversations/{number}/delete")
+    ConversationView delete(@AuthenticationPrincipal UUID owner, @PathVariable long number,
+            @RequestParam boolean confirm) {
+        if (!confirm) throw new IllegalArgumentException("Confirmation required");
+        var dialog = conversations.byNumber(owner, number);
+        conversations.delete(owner, number);
+        return view(dialog);
+    }
+
+    @GetMapping("/conversations/{number}/messages")
+    Page<MessageView> messages(@AuthenticationPrincipal UUID owner, @PathVariable long number,
             @RequestParam(defaultValue = "0") int offset, @RequestParam(defaultValue = "20") int limit) {
-        return map(conversations.history(owner, id, new PageRequest(offset, limit)), message ->
+        return map(conversations.history(owner, conversations.byNumber(owner, number).getId(), new PageRequest(offset, limit)), message ->
             new MessageView(message.getId(), message.getTaskId(), message.getSequence(),
                 message.getMessage().getRole(), message.getMessage().getContent(), message.getCreatedAt()));
     }
 
-    @PostMapping("/conversations/{id}/tasks")
+    @PostMapping("/conversations/{number}/tasks")
     @ResponseStatus(HttpStatus.ACCEPTED)
-    TaskView submit(@AuthenticationPrincipal UUID owner, @PathVariable UUID id,
+    TaskResponse submit(@AuthenticationPrincipal UUID owner, @PathVariable long number,
             @RequestHeader("Idempotency-Key") UUID key, @RequestBody SubmitTaskBody body) {
-        return tasks.submit(owner, new SubmitTaskRequest(id, body.getText(), Channel.CLI, key.toString()));
+        var id = conversations.byNumber(owner, number).getId();
+        return TaskResponse.of(tasks.submit(owner, new SubmitTaskRequest(id, body.getText(), Channel.CLI, key.toString())), number);
     }
 
     @GetMapping("/tasks/{id}")
-    TaskView task(@AuthenticationPrincipal UUID owner, @PathVariable UUID id) {
-        return tasks.get(owner, id);
+    TaskResponse task(@AuthenticationPrincipal UUID owner, @PathVariable UUID id) {
+        var task = tasks.get(owner, id);
+        return TaskResponse.of(task, conversations.get(owner, task.getConversationId()).getNumber());
     }
 
-    @GetMapping("/conversations/{id}/tasks")
-    Page<TaskView> tasks(@AuthenticationPrincipal UUID owner, @PathVariable UUID id,
+    @GetMapping("/conversations/{number}/tasks")
+    Page<TaskResponse> tasks(@AuthenticationPrincipal UUID owner, @PathVariable long number,
             @RequestParam(defaultValue = "0") int offset, @RequestParam(defaultValue = "20") int limit) {
-        return tasks.list(owner, id, new PageRequest(offset, limit));
+        var id = conversations.byNumber(owner, number).getId();
+        return map(tasks.list(owner, id, new PageRequest(offset, limit)), task -> TaskResponse.of(task, number));
     }
 
     @GetMapping("/reminders")
@@ -95,7 +118,7 @@ class AssistantController {
     }
 
     private static ConversationView view(Conversation value) {
-        return new ConversationView(value.getId(), value.getTitle(), value.getCreatedAt());
+        return new ConversationView(value.getNumber(), value.getTitle(), value.getCreatedAt());
     }
 
     private static <S, T> Page<T> map(Page<S> page, Function<S, T> mapper) {

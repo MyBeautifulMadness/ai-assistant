@@ -14,6 +14,7 @@ import com.aiassistant.contracts.memory.StoredMessage;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.RowMapper;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
 import java.time.OffsetDateTime;
 import java.util.List;
@@ -22,7 +23,7 @@ import java.util.UUID;
 @Service
 class JdbcConversationService implements ConversationService {
     private static final RowMapper<Conversation> CONVERSATION = (rs, row) -> new Conversation(
-        rs.getObject("id", UUID.class), rs.getObject("owner_id", UUID.class), rs.getString("title"),
+        rs.getObject("id", UUID.class), rs.getObject("owner_id", UUID.class), rs.getLong("dialog_number"), rs.getString("title"),
         rs.getObject("created_at", OffsetDateTime.class).toInstant());
 
     private final JdbcTemplate db;
@@ -33,31 +34,81 @@ class JdbcConversationService implements ConversationService {
         this.owner = owner;
     }
 
+    private static String validTitle(String title) {
+        if (title == null || title.isBlank() || title.length() > 200 || title.indexOf(0) >= 0) {
+            throw error(ErrorCode.INVALID_ARGUMENT, "Введите название от 1 до 200 символов.");
+        }
+        return title.strip().replaceAll("\\R+", " ");
+    }
+
     @Override
     public Conversation create(UUID ownerId, String title) {
-        if (title == null || title.isBlank() || title.length() > 200 || title.indexOf(0) >= 0) {
-            throw error(ErrorCode.INVALID_ARGUMENT, "Conversation title must contain 1 to 200 characters");
-        }
         UUID workspace = owner.workspaceFor(ownerId)
             .orElseThrow(() -> error(ErrorCode.NOT_FOUND, "Workspace not found"));
         return db.queryForObject("""
             INSERT INTO conversations (id, owner_id, workspace_id, title) VALUES (?, ?, ?, ?)
-            RETURNING id, owner_id, title, created_at
-            """, CONVERSATION, UUID.randomUUID(), ownerId, workspace, title.strip());
+            RETURNING id, owner_id, dialog_number, title, created_at
+            """, CONVERSATION, UUID.randomUUID(), ownerId, workspace, validTitle(title));
     }
 
     @Override
     public Conversation get(UUID ownerId, UUID conversationId) {
         return db.query("""
-            SELECT id, owner_id, title, created_at FROM conversations WHERE owner_id = ? AND id = ?
+            SELECT * FROM conversations WHERE owner_id = ? AND id = ? AND deleted_at IS NULL
             """, CONVERSATION, ownerId, conversationId).stream().findFirst()
-            .orElseThrow(() -> error(ErrorCode.NOT_FOUND, "Conversation not found"));
+            .orElseThrow(JdbcConversationService::notFound);
+    }
+
+    @Override
+    public Conversation byNumber(UUID ownerId, long number) {
+        return db.query("""
+            SELECT * FROM conversations WHERE owner_id = ? AND dialog_number = ? AND deleted_at IS NULL
+            """, CONVERSATION, ownerId, number).stream().findFirst().orElseThrow(JdbcConversationService::notFound);
+    }
+
+    @Override
+    public Conversation rename(UUID ownerId, long number, String title) {
+        return db.query("""
+            UPDATE conversations SET title = ? WHERE owner_id = ? AND dialog_number = ? AND deleted_at IS NULL
+            RETURNING *
+            """, CONVERSATION, validTitle(title), ownerId, number).stream().findFirst()
+            .orElseThrow(JdbcConversationService::notFound);
+    }
+
+    @Override
+    @Transactional
+    public void delete(UUID ownerId, long number) {
+        // Serialize with Telegram selection, then exclude submissions for this conversation.
+        db.queryForList("SELECT id FROM owners WHERE id = ? FOR UPDATE", UUID.class, ownerId);
+        UUID id = db.queryForList("""
+            SELECT id FROM conversations WHERE owner_id = ? AND dialog_number = ? AND deleted_at IS NULL FOR UPDATE
+            """, UUID.class, ownerId, number).stream().findFirst().orElseThrow(JdbcConversationService::notFound);
+        if (Boolean.TRUE.equals(db.queryForObject("""
+            SELECT EXISTS (SELECT 1 FROM tasks WHERE conversation_id = ? AND status IN ('QUEUED','RUNNING'))
+            """, Boolean.class, id))) {
+            throw error(ErrorCode.CONFLICT, "Дождитесь завершения задач диалога и повторите удаление.");
+        }
+        db.update("DELETE FROM telegram_dialogs WHERE owner_id = ? AND conversation_id = ?", ownerId, id);
+        db.update("DELETE FROM telegram_task_deliveries WHERE task_id IN (SELECT id FROM tasks WHERE conversation_id = ?)", id);
+        db.update("DELETE FROM context_summaries WHERE conversation_id = ?", id);
+        db.update("DELETE FROM messages WHERE conversation_id = ?", id);
+        // Preserve the foreign keys of saved facts and the deduplication keys of completed tasks.
+        db.update("""
+            UPDATE tasks SET text = '[deleted]', answer = CASE WHEN status = 'SUCCEEDED' THEN '' END,
+                error = CASE WHEN status = 'FAILED' THEN '{"code":"NOT_FOUND","message":"Deleted","retryable":false}'::jsonb END
+            WHERE conversation_id = ?
+            """, id);
+        db.update("UPDATE conversations SET title = '', deleted_at = now() WHERE id = ?", id);
+    }
+
+    private static ContractException notFound() {
+        return error(ErrorCode.NOT_FOUND, "Диалог не найден. Проверьте /conversations.");
     }
 
     @Override
     public Page<Conversation> list(UUID ownerId, PageRequest page) {
         return window(db.query("""
-            SELECT id, owner_id, title, created_at FROM conversations WHERE owner_id = ?
+            SELECT * FROM conversations WHERE owner_id = ? AND deleted_at IS NULL
             ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?
             """, CONVERSATION, ownerId, page.getLimit() + 1, page.getOffset()), page);
     }

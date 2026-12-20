@@ -2,6 +2,7 @@ package com.aiassistant.interfaces.telegram;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.stereotype.Component;
@@ -22,19 +23,28 @@ class TelegramClient {
     private static final int MESSAGE_SIZE = 3900;
     private final HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build();
     private final ObjectMapper json;
-    private final String base;
+    private final URI base;
     private final AtomicReference<Instant> sendAfter = new AtomicReference<>(Instant.MIN);
 
+    @Autowired
     TelegramClient(ObjectMapper json, @Value("${assistant.telegram.token:}") String token) {
+        this(json, endpoint(token));
+    }
+
+    TelegramClient(ObjectMapper json, URI base) {
+        this.json = json;
+        this.base = base;
+    }
+
+    private static URI endpoint(String token) {
         if (!token.matches("[0-9]+:[A-Za-z0-9_-]+")) {
             throw new IllegalArgumentException("TELEGRAM_BOT_TOKEN must be configured for Telegram");
         }
-        this.json = json;
-        this.base = "https://api.telegram.org/bot" + token + "/";
+        return URI.create("https://api.telegram.org/bot" + token + "/");
     }
 
-    JsonNode updates(Long offset) throws Failure, InterruptedException {
-        var args = json.createObjectNode().put("timeout", 10).put("limit", 25);
+    JsonNode updates(Long offset, boolean pending) throws Failure, InterruptedException {
+        var args = json.createObjectNode().put("timeout", pending ? 1 : 10).put("limit", 25);
         args.putArray("allowed_updates").add("message");
         if (offset != null) {
             args.put("offset", offset);
@@ -46,7 +56,15 @@ class TelegramClient {
         return result;
     }
 
+    long sendWaiting(long chat) throws Failure, InterruptedException {
+        return post(chat, null, "Жду ответ…").path("message_id").asLong();
+    }
+
     void send(long chat, String text) throws Failure, InterruptedException {
+        deliver(chat, null, text);
+    }
+
+    void deliver(long chat, Long waitingMessage, String text) throws Failure, InterruptedException {
         for (int start = 0; start < text.length();) {
             int end = Math.min(start + MESSAGE_SIZE, text.length());
             if (end < text.length() && Character.isHighSurrogate(text.charAt(end - 1))) {
@@ -54,26 +72,41 @@ class TelegramClient {
             }
             String part = text.substring(start, end);
             if (!part.isBlank()) {
-                Instant now = Instant.now();
-                if (now.isBefore(sendAfter.get())) {
-                    throw new Failure(Math.max(2, Duration.between(now, sendAfter.get()).toSeconds() + 1), true, true);
-                }
-                try {
-                    call("sendMessage", json.createObjectNode().put("chat_id", chat).put("text", part));
-                } catch (Failure e) {
-                    if (e.rateLimited()) {
-                        Instant until = Instant.now().plusSeconds(e.retrySeconds());
-                        sendAfter.accumulateAndGet(until, (previous, next) -> previous.isAfter(next) ? previous : next);
-                    }
-                    throw e;
-                }
+                post(chat, waitingMessage, part);
+                waitingMessage = null;
             }
             start = end;
         }
     }
 
+    private JsonNode post(long chat, Long messageId, String text) throws Failure, InterruptedException {
+        Instant now = Instant.now();
+        if (now.isBefore(sendAfter.get())) {
+            throw new Failure(Math.max(2, Duration.between(now, sendAfter.get()).toSeconds() + 1), true, true);
+        }
+        var args = json.createObjectNode().put("chat_id", chat).put("text", text);
+        try {
+            if (messageId != null) {
+                try {
+                    return call("editMessageText", args.put("message_id", messageId));
+                } catch (Failure e) {
+                    if (e.retryable()) throw e;
+                    // The user may have deleted the placeholder before the answer arrived.
+                    args.remove("message_id");
+                }
+            }
+            return call("sendMessage", args);
+        } catch (Failure e) {
+            if (e.rateLimited()) {
+                Instant until = Instant.now().plusSeconds(e.retrySeconds());
+                sendAfter.accumulateAndGet(until, (previous, next) -> previous.isAfter(next) ? previous : next);
+            }
+            throw e;
+        }
+    }
+
     private JsonNode call(String method, JsonNode args) throws Failure, InterruptedException {
-        HttpRequest request = HttpRequest.newBuilder(URI.create(base + method)).timeout(Duration.ofSeconds(20))
+        HttpRequest request = HttpRequest.newBuilder(base.resolve(method)).timeout(Duration.ofSeconds(20))
             .header("Content-Type", "application/json")
             .POST(HttpRequest.BodyPublishers.ofString(args.toString())).build();
         try {
@@ -84,6 +117,11 @@ class TelegramClient {
             }
             long retry = body == null ? 2 : body.path("parameters").path("retry_after").asLong(2);
             int status = body == null ? response.statusCode() : body.path("error_code").asInt(response.statusCode());
+            // A retry can reach Telegram after the previous edit already succeeded.
+            if (method.equals("editMessageText") && status == 400 && body != null
+                    && body.path("description").asText().contains("message is not modified")) {
+                return body;
+            }
             boolean retryable = status < 400 || status == 408 || status == 429 || status >= 500;
             throw new Failure(Math.clamp(retry, 2, 3600), retryable, status == 429);
         } catch (IOException e) {

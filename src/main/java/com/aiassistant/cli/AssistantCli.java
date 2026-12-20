@@ -120,7 +120,7 @@ public final class AssistantCli implements Callable<Integer> {
     }
 
     @Command(name = "submit", description = "Queue a task in a conversation.")
-    int submit(@Parameters(index = "0", paramLabel = "CONVERSATION") UUID conversation,
+    int submit(@Parameters(index = "0", paramLabel = "NUMBER") long conversation,
             @Parameters(index = "1", paramLabel = "TEXT") String text,
             @Option(names = "--key", description = "Reuse the request UUID when retrying a submission.") UUID key,
             @Option(names = "--wait", description = "Wait for the result.") boolean wait)
@@ -133,10 +133,23 @@ public final class AssistantCli implements Callable<Integer> {
     }
 
     @Command(name = "list", description = "List tasks in a conversation.")
-    int list(@Parameters(paramLabel = "CONVERSATION") UUID conversation,
+    int list(@Parameters(paramLabel = "NUMBER") long conversation,
             @Option(names = "--offset", defaultValue = "0") int offset,
             @Option(names = "--limit", defaultValue = "20") int limit) throws IOException, InterruptedException {
         return print(request(paged("conversations/" + conversation + "/tasks", offset, limit), null, null));
+    }
+
+    @Command(name = "rename", description = "Rename a conversation by number.")
+    int rename(@Parameters(index = "0", paramLabel = "NUMBER") long number,
+            @Parameters(index = "1", paramLabel = "TITLE") String title) throws IOException, InterruptedException {
+        return print(request("conversations/" + number + "/rename", json.createObjectNode().put("title", title), null));
+    }
+
+    @Command(name = "delete", description = "Delete a conversation and its history, keeping shared memory.")
+    int delete(@Parameters(paramLabel = "NUMBER") long number,
+            @Option(names = "--confirm", required = true) boolean confirm) throws IOException, InterruptedException {
+        if (!confirm) throw new CliFailure("Подтвердите удаление через --confirm.");
+        return print(request("conversations/" + number + "/delete?confirm=true", json.createObjectNode(), null));
     }
 
     @Command(name = "reminders", description = "List your reminders.")
@@ -201,7 +214,7 @@ public final class AssistantCli implements Callable<Integer> {
             } catch (IOException ignored) {
                 // A reverse proxy may return an HTML error body.
             }
-            throw new CliFailure(message);
+            throw new CliFailure(message, response.statusCode());
         }
         return json.readTree(response.body());
     }
@@ -232,6 +245,11 @@ public final class AssistantCli implements Callable<Integer> {
     }
 
     static final class CliFailure extends RuntimeException {
-        CliFailure(String message) { super(message); }
+        final int status;
+        CliFailure(String message) { this(message, 0); }
+        CliFailure(String message, int status) {
+            super(message);
+            this.status = status;
+        }
     }
 }

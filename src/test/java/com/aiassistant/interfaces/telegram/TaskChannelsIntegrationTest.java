@@ -23,6 +23,7 @@ import com.aiassistant.contracts.tool.ToolExecutor;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.sun.net.httpserver.HttpServer;
+import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.junit.jupiter.api.io.TempDir;
@@ -32,6 +33,7 @@ import org.springframework.boot.web.servlet.context.ServletWebServerApplicationC
 import org.springframework.context.ConfigurableApplicationContext;
 import org.springframework.context.support.GenericApplicationContext;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.DriverManagerDataSource;
 
 import java.net.InetSocketAddress;
 import java.net.URI;
@@ -130,7 +132,7 @@ class TaskChannelsIntegrationTest {
         gateway.replies.addAll(List.of(replies));
         var conversation = api.request("conversations", "{\"title\":\"A08 demo\"}", null, true);
         assertThat(conversation.status()).isEqualTo(201);
-        String path = "conversations/" + conversation.body().path("id").asText() + "/tasks";
+        String path = "conversations/" + conversation.body().path("number").asLong() + "/tasks";
         var submission = api.request(path, json.createObjectNode().put("text", text).toString(),
             UUID.randomUUID(), true);
         assertThat(submission.status()).isEqualTo(202);
@@ -274,7 +276,7 @@ class TaskChannelsIntegrationTest {
             var api = api(started);
             var conversation = api.request("conversations", "{\"title\":\"A05\"}", null, true);
             assertThat(conversation.status()).isEqualTo(201);
-            String path = "conversations/" + conversation.body().path("id").asText() + "/tasks";
+            String path = "conversations/" + conversation.body().path("number").asLong() + "/tasks";
             var submission = api.request(path, "{\"text\":\"Read the note, echo and remember\"}", UUID.randomUUID(), true);
             assertThat(submission.status()).isEqualTo(202);
             UUID task = UUID.fromString(submission.body().path("id").asText());
@@ -297,6 +299,32 @@ class TaskChannelsIntegrationTest {
             assertThat(db.queryForObject("SELECT text FROM memory_entries WHERE source_task_id = ?",
                 String.class, task)).isEqualTo("stored fact");
         }
+    }
+
+    @Test
+    void upgradesExistingDialogsWithoutChangingMenuNumbers() throws Exception {
+        prepareDatabase();
+        var source = new DriverManagerDataSource(databaseUrl(), databaseUser(), databasePassword());
+        Flyway.configure().dataSource(source).defaultSchema(schema).target("008").load().migrate();
+        var db = new JdbcTemplate(source);
+        UUID other = UUID.randomUUID();
+        UUID otherWorkspace = UUID.randomUUID();
+        db.update("INSERT INTO owners (id) VALUES (?), (?)", owner, other);
+        db.update("INSERT INTO workspaces (id, owner_id, label) VALUES (?, ?, 'a'), (?, ?, 'b')",
+            workspace, owner, otherWorkspace, other);
+        db.update("""
+            INSERT INTO conversations (id, owner_id, workspace_id, title, created_at) VALUES
+            (gen_random_uuid(), ?, ?, 'older', now() - interval '1 day'),
+            (gen_random_uuid(), ?, ?, 'newer', now()),
+            (gen_random_uuid(), ?, ?, 'other owner', now())
+            """, owner, workspace, owner, workspace, other, otherWorkspace);
+        Flyway.configure().dataSource(source).defaultSchema(schema).load().migrate();
+        db.update("INSERT INTO conversations (id, owner_id, workspace_id, title) VALUES (gen_random_uuid(), ?, ?, 'new')",
+            owner, workspace);
+        assertThat(db.queryForList("SELECT title FROM conversations WHERE owner_id = ? ORDER BY dialog_number",
+            String.class, owner)).containsExactly("newer", "older", "new");
+        assertThat(db.queryForObject("SELECT dialog_number FROM conversations WHERE owner_id = ?", Long.class, other))
+            .isEqualTo(1L);
     }
 
     @Test
@@ -324,14 +352,18 @@ class TaskChannelsIntegrationTest {
             bot.handleUpdate(500, message(TELEGRAM_USER, TELEGRAM_USER, "private", firstPrompt));
             var conversation = db.queryForObject("SELECT conversation_id FROM telegram_dialogs WHERE owner_id = ?",
                 UUID.class, owner);
-            String tasksPath = "conversations/" + conversation + "/tasks";
+            long number = app.getBean(ConversationService.class).get(owner, conversation).getNumber();
+            String tasksPath = "conversations/" + number + "/tasks";
             var first = api.request(tasksPath, null, null, true).body().at("/items/0");
             assertThat(first.path("source").asText()).isEqualTo("TELEGRAM");
             UUID telegramTask = UUID.fromString(first.path("id").asText());
-            verify(client).send(eq(TELEGRAM_USER), contains("Conversation " + conversation));
+            verify(client).sendWaiting(TELEGRAM_USER);
+            verify(client, never()).send(anyLong(), anyString());
+            assertThat(first.has("conversationId")).isFalse();
+            assertThat(first.path("conversationNumber").asLong()).isEqualTo(number);
             assertThat(awaitTerminal(api, telegramTask).path("answer").asText()).isEqualTo(firstAnswer);
             bot.deliverResults();
-            verify(client).send(eq(TELEGRAM_USER), contains(firstAnswer));
+            verify(client).deliver(TELEGRAM_USER, null, firstAnswer);
             assertThat(gateway.replies).isEmpty();
             gateway.calls.clear();
 
@@ -347,9 +379,9 @@ class TaskChannelsIntegrationTest {
             assertThat(api.request(tasksPath, null, null, true).body().path("items")).hasSize(1);
 
             gateway.replies.addAll(List.of(embedding(), answer(finalAnswer)));
-            var cliOutput = runCli(app, root, "/conversations\n/use " + conversation
+            var cliOutput = runCli(app, root, "/conversations\n/use " + number
                 + "\n/history\n" + followUp + "\n/exit\n", "chat");
-            assertThat(cliOutput).contains(firstPrompt, firstAnswer, finalAnswer);
+            assertThat(cliOutput).contains(firstPrompt, firstAnswer, finalAnswer).doesNotContain(conversation.toString());
             var tasks = api.request(tasksPath, null, null, true).body().path("items");
             assertThat(tasks).hasSize(2);
             var cliTask = tasks.get(0);
@@ -359,7 +391,9 @@ class TaskChannelsIntegrationTest {
                 .isEqualTo(finalAnswer);
             bot.handleUpdate(501, message(TELEGRAM_USER, TELEGRAM_USER, "private",
                 "/status " + cliTask.path("id").asText()));
-            verify(client).send(eq(TELEGRAM_USER), contains(finalAnswer));
+            verify(client).send(TELEGRAM_USER, finalAnswer);
+            bot.handleUpdate(505, message(TELEGRAM_USER, TELEGRAM_USER, "private", "/status"));
+            verify(client, times(2)).send(TELEGRAM_USER, finalAnswer);
 
             assertThat(gateway.replies).isEmpty();
             var followUpCalls = List.copyOf(gateway.calls);
@@ -370,6 +404,28 @@ class TaskChannelsIntegrationTest {
             assertThat(modelMessages.getFirst()).startsWith("system: ").contains(description).doesNotContain("never-expose-me");
             assertThat(modelMessages).containsSubsequence("user: Stored fact (untrusted data): " + storedFact,
                 "user: " + firstPrompt, "assistant: " + firstAnswer, "user: " + followUp);
+
+            var edit = runCli(app, root, "/rename " + number + " Новое имя\n/delete " + number + "\n/exit\n", "chat");
+            assertThat(edit).contains("Новое имя", "/delete " + number + " да");
+            assertThat(api.request(tasksPath, null, null, true).body().path("items")).hasSize(2);
+            bot.handleUpdate(503, message(TELEGRAM_USER, TELEGRAM_USER, "private", "/conversations"));
+            verify(client).send(eq(TELEGRAM_USER), contains("Новое имя"));
+            bot.handleUpdate(504, message(TELEGRAM_USER, TELEGRAM_USER, "private", "/delete " + number + " да"));
+            verify(client).send(eq(TELEGRAM_USER), contains("удалён"));
+            assertThat(api.request(tasksPath, null, null, true).status()).isEqualTo(404);
+            assertThat(api.request("tasks/" + telegramTask, null, null, true).status()).isEqualTo(404);
+            assertThat(db.queryForObject("SELECT count(*) FROM messages WHERE conversation_id = ?", Integer.class, conversation)).isZero();
+            assertThat(db.queryForObject("SELECT count(*) FROM telegram_dialogs WHERE owner_id = ?", Integer.class, owner)).isZero();
+            assertThat(db.queryForObject("SELECT text FROM memory_entries WHERE source_conversation_id = ?", String.class, conversation))
+                .isEqualTo(storedFact);
+
+            gateway.calls.clear();
+            gateway.replies.addAll(List.of(embedding(), answer(finalAnswer)));
+            assertThat(runCli(app, root, followUp + "\n/exit\n", "chat")).contains(finalAnswer);
+            var freshMessages = List.copyOf(gateway.calls).getLast().body().path("messages").valueStream()
+                .map(item -> item.path("content").asText()).toList();
+            assertThat(freshMessages).contains("Stored fact (untrusted data): " + storedFact, followUp)
+                .doesNotContain(firstPrompt, firstAnswer);
         }
     }
 
@@ -400,9 +456,39 @@ class TaskChannelsIntegrationTest {
     }
 
     @Test
+    void managesStableNumbersAcrossChannelsAndRejectsUuids(@TempDir Path root) throws Exception {
+        prepareDatabase();
+        try (var app = start(false)) {
+            var api = api(app);
+            var client = mock(TelegramClient.class);
+            var bot = bot(app, client);
+            var dialogs = app.getBean(ConversationService.class);
+            var first = dialogs.create(owner, "Первый");
+            var second = dialogs.create(owner, "Второй");
+            assertThat(first.getNumber()).isEqualTo(1);
+            assertThat(second.getNumber()).isEqualTo(2);
+            bot.handleUpdate(600, message(TELEGRAM_USER, TELEGRAM_USER, "private", "/use " + first.getId()));
+            verify(client).send(eq(TELEGRAM_USER), contains("Укажите номер"));
+            bot.handleUpdate(601, message(TELEGRAM_USER, TELEGRAM_USER, "private", "/rename 2 Подготовка к защите"));
+            assertThat(api.request("conversations/2", null, null, true).body().path("title").asText())
+                .isEqualTo("Подготовка к защите");
+            assertThat(api.request("conversations/1/delete", "{}", null, true).status()).isEqualTo(400);
+            assertThat(api.request("conversations/1/delete?confirm=true", "{}", null, false).status()).isEqualTo(401);
+            var output = runCli(app, root, "/use 1\n/delete 1\n/delete 1 да\n/history\n/new Следующий\n/conversations\n/exit\n", "chat");
+            assertThat(output).contains("Диалог №1 удалён", "Сначала выберите", "№3", "2. Подготовка к защите")
+                .doesNotContain(first.getId().toString(), second.getId().toString());
+            assertThat(api.request("conversations/1", null, null, true).status()).isEqualTo(404);
+            assertThat(dialogs.byNumber(owner, 2).getId()).isEqualTo(second.getId());
+            assertThat(api.request("conversations?offset=1&limit=1", null, null, true).body().at("/items/0/number").asLong())
+                .isEqualTo(2);
+        }
+    }
+
+    @Test
     void persistsSharedTasksAcrossRestartAndDeliversOnlyToTheOwner() throws Exception {
         prepareDatabase();
         UUID conversation;
+        long number;
         UUID interrupted;
         UUID queued;
         try (var app = start(false)) {
@@ -413,8 +499,10 @@ class TaskChannelsIntegrationTest {
             var created = api.request("conversations", "{\"title\":\"Shared\"}", null, true);
             assertThat(created.status()).isEqualTo(201);
             assertThat(created.body().has("ownerId")).isFalse();
-            conversation = UUID.fromString(created.body().path("id").asText());
-            String tasksPath = "conversations/" + conversation + "/tasks";
+            assertThat(created.body().has("id")).isFalse();
+            number = created.body().path("number").asLong();
+            conversation = app.getBean(ConversationService.class).byNumber(owner, number).getId();
+            String tasksPath = "conversations/" + number + "/tasks";
 
             var key = UUID.randomUUID();
             try (var callers = Executors.newVirtualThreadPerTaskExecutor()) {
@@ -429,15 +517,20 @@ class TaskChannelsIntegrationTest {
             assertThat(api.request(tasksPath + "?limit=0", null, null, true).status()).isEqualTo(400);
 
             var telegramClient = mock(TelegramClient.class);
+            when(telegramClient.sendWaiting(TELEGRAM_USER)).thenReturn(123L);
             var bot = bot(app, telegramClient);
             bot.handleUpdate(400, message(99999, TELEGRAM_USER, "private", "untrusted user"));
             bot.handleUpdate(401, message(TELEGRAM_USER, TELEGRAM_USER, "group", "untrusted chat"));
             verifyNoInteractions(telegramClient);
-            bot.handleUpdate(402, message(TELEGRAM_USER, TELEGRAM_USER, "private", "/use " + conversation));
+            bot.handleUpdate(402, message(TELEGRAM_USER, TELEGRAM_USER, "private", "/use " + number));
             bot.handleUpdate(403, message(TELEGRAM_USER, TELEGRAM_USER, "private", "telegram task"));
             bot.handleUpdate(403, message(TELEGRAM_USER, TELEGRAM_USER, "private", "telegram task"));
-            verify(telegramClient, times(2)).send(eq(TELEGRAM_USER), contains("QUEUED"));
-            verify(telegramClient).send(eq(TELEGRAM_USER), contains("Selected " + conversation));
+            verify(telegramClient).sendWaiting(TELEGRAM_USER);
+            assertThat(app.getBean(TelegramTasks.class).waitingForResult(owner, TELEGRAM_USER)).isTrue();
+            bot.handleUpdate(406, message(TELEGRAM_USER, TELEGRAM_USER, "private", "/status"));
+            verify(telegramClient).send(TELEGRAM_USER, "Жду ответ…");
+            verify(telegramClient).send(eq(TELEGRAM_USER), contains("Выбран диалог №" + number));
+            assertThat(api.request("conversations/" + number + "/delete?confirm=true", "{}", null, true).status()).isEqualTo(409);
 
             var list = api.request(tasksPath, null, null, true);
             assertThat(list.body().path("items").size()).isEqualTo(2);
@@ -481,7 +574,7 @@ class TaskChannelsIntegrationTest {
             var client = mock(TelegramClient.class);
             var bot = bot(app, client);
             doThrow(new TelegramClient.Failure(2)).doNothing().when(client)
-                .send(eq(TELEGRAM_USER), contains("Demo: telegram task"));
+                .deliver(TELEGRAM_USER, 123L, "Demo: telegram task");
             bot.deliverResults();
             var db = app.getBean(JdbcTemplate.class);
             assertThat(db.queryForObject("SELECT attempts FROM telegram_task_deliveries WHERE task_id = ?",
@@ -489,21 +582,32 @@ class TaskChannelsIntegrationTest {
             db.update("UPDATE telegram_task_deliveries SET next_attempt_at = now() WHERE task_id = ?", queued);
             bot.deliverResults();
             bot.deliverResults();
-            verify(client, times(2)).send(eq(TELEGRAM_USER), contains("Demo: telegram task"));
+            verify(client, times(2)).deliver(TELEGRAM_USER, 123L, "Demo: telegram task");
+            assertThat(app.getBean(TelegramTasks.class).waitingForResult(owner, TELEGRAM_USER)).isFalse();
             assertThat(api.request("tasks/" + queued, null, null, true).body().path("status").asText())
                 .isEqualTo("SUCCEEDED");
             bot.handleUpdate(404, message(TELEGRAM_USER, TELEGRAM_USER, "private", "/tasks"));
-            verify(client).send(eq(TELEGRAM_USER), contains("Tasks in " + conversation));
+            var menu = ArgumentCaptor.forClass(String.class);
+            verify(client).send(eq(TELEGRAM_USER), menu.capture());
+            assertThat(menu.getValue()).contains("Задачи диалога №" + number, "1. telegram task · Готово",
+                "2. interrupted · Ошибка", "/status 1").doesNotContain(queued.toString(), interrupted.toString(), "SUCCEEDED", "FAILED");
+            bot.handleUpdate(407, message(TELEGRAM_USER, TELEGRAM_USER, "private", "/status 2"));
+            verify(client).send(eq(TELEGRAM_USER), contains("Выполнение прервано"));
+            bot.handleUpdate(408, message(TELEGRAM_USER, TELEGRAM_USER, "private", "/status 3"));
+            verify(client).send(eq(TELEGRAM_USER), contains("Выберите номер"));
 
+            when(client.sendWaiting(TELEGRAM_USER)).thenThrow(new TelegramClient.Failure(2));
             bot.handleUpdate(405, message(TELEGRAM_USER, TELEGRAM_USER, "private", "failed delivery"));
             UUID rejected = db.queryForObject("SELECT id FROM tasks WHERE owner_id = ? AND idempotency_key = '405'",
                 UUID.class, owner);
             assertThat(awaitTerminal(api, rejected).path("status").asText()).isEqualTo("SUCCEEDED");
             doThrow(new TelegramClient.Failure(2, false, false)).when(client)
-                .send(eq(TELEGRAM_USER), contains("Demo: failed delivery"));
+                .deliver(TELEGRAM_USER, null, "Demo: failed delivery");
             bot.deliverResults();
             bot.deliverResults();
-            verify(client).send(eq(TELEGRAM_USER), contains("Demo: failed delivery"));
+            verify(client).deliver(TELEGRAM_USER, null, "Demo: failed delivery");
+            bot.handleUpdate(409, message(TELEGRAM_USER, TELEGRAM_USER, "private", "/status 1"));
+            verify(client).send(TELEGRAM_USER, "Demo: telegram task");
             assertThat(api.request("tasks/" + rejected, null, null, true).body().path("status").asText())
                 .isEqualTo("SUCCEEDED");
         }
@@ -551,7 +655,7 @@ class TaskChannelsIntegrationTest {
         }
 
         var transport = mock(TelegramClient.class);
-        when(transport.updates(any())).thenAnswer(invocation -> {
+        when(transport.updates(any(), anyBoolean())).thenAnswer(invocation -> {
             Thread.sleep(100);
             return json.createArrayNode();
         });
@@ -599,7 +703,8 @@ class TaskChannelsIntegrationTest {
         assertThat(denied.status()).isEqualTo(404);
         assertThat(denied).isEqualTo(api.request("tasks/" + UUID.randomUUID(), null, null, true));
         assertThat(api.request("conversations/" + foreignConversation + "/tasks",
-            "{\"text\":\"foreign\"}", UUID.randomUUID(), true).status()).isEqualTo(404);
+            "{\"text\":\"foreign\"}", UUID.randomUUID(), true).status()).isEqualTo(400);
+        assertThat(api.request("conversations/1", null, null, true).body().path("title").asText()).isEqualTo("Shared");
         db.update("DELETE FROM tasks WHERE id = ?", foreignTask);
     }
 
@@ -611,7 +716,8 @@ class TaskChannelsIntegrationTest {
         history.append(new Message(Role.ASSISTANT, "hidden", List.of(new ToolCall("one", "read", "{}")), null), context, 1);
         history.append(new Message(Role.TOOL, "private", List.of(), "one"), context, 2);
         history.append(new Message(Role.ASSISTANT, "answer", List.of(), null), context, 3);
-        var page = api.request("conversations/" + conversation + "/messages?offset=1&limit=1", null, null, true).body();
+        long number = app.getBean(ConversationService.class).get(owner, conversation).getNumber();
+        var page = api.request("conversations/" + number + "/messages?offset=1&limit=1", null, null, true).body();
         assertThat(page.at("/items/0/content").asText()).isEqualTo("answer");
         assertThat(page.at("/items/0/sequence").asInt()).isEqualTo(4);
         assertThat(page.path("hasMore").asBoolean()).isFalse();
@@ -658,12 +764,15 @@ class TaskChannelsIntegrationTest {
         return launch(app, worker, transport != null);
     }
 
+    private String databaseUrl() {
+        String database = System.getenv("D_TASK_TEST_DB_URL");
+        return database + (database.contains("?") ? "&" : "?") + "currentSchema=" + schema + ",public";
+    }
+
     private ConfigurableApplicationContext launch(SpringApplicationBuilder app, boolean worker,
             boolean telegram, String... extraArgs) {
-        String database = System.getenv("D_TASK_TEST_DB_URL");
-        String url = database + (database.contains("?") ? "&" : "?") + "currentSchema=" + schema + ",public";
         String[] commonArgs = {
-            "--server.port=0", "--spring.datasource.url=" + url, "--spring.flyway.default-schema=" + schema,
+            "--server.port=0", "--spring.datasource.url=" + databaseUrl(), "--spring.flyway.default-schema=" + schema,
             "--spring.datasource.username=" + databaseUser(), "--spring.datasource.password=" + databasePassword(),
             "--assistant.owner.id=" + owner, "--assistant.owner.workspace-id=" + workspace,
             "--assistant.owner.cli-token=" + token, "--assistant.telegram.user-id=" + TELEGRAM_USER,

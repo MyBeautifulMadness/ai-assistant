@@ -9,6 +9,7 @@ import com.aiassistant.contracts.task.TaskService;
 import com.aiassistant.contracts.task.TaskStatus;
 import com.aiassistant.contracts.task.TaskView;
 import com.aiassistant.gateway.ModelInfoService;
+import com.aiassistant.interfaces.DialogCommand;
 import com.fasterxml.jackson.databind.JsonNode;
 import jakarta.annotation.PreDestroy;
 import org.slf4j.Logger;
@@ -20,6 +21,7 @@ import org.springframework.stereotype.Component;
 
 import java.time.Duration;
 import java.time.Instant;
+import java.util.List;
 import java.util.UUID;
 import java.util.stream.Collectors;
 
@@ -27,15 +29,18 @@ import java.util.stream.Collectors;
 @ConditionalOnProperty(name = "assistant.telegram.enabled", havingValue = "true")
 class TelegramBot {
     private static final Logger LOG = LoggerFactory.getLogger(TelegramBot.class);
-    private static final PageRequest FIRST_PAGE = new PageRequest(0, 20);
     private static final String HELP = """
-        Send a message to queue a task.
+        Отправьте сообщение или выберите команду.
         /model — показать модель, способ подключения и эмбеддинги
-        /new [title] — create and select a conversation
-        /conversations — list conversations
-        /use <conversation-id> — select a conversation
-        /tasks — list tasks in the selected conversation
-        /status <task-id> — show status and result
+        /new [название] — создать и выбрать диалог
+        /conversations — список диалогов
+        /use номер — выбрать диалог
+        /rename номер название — переименовать диалог
+        /delete номер — удалить диалог с подтверждением
+        /tasks — последние задачи текущего диалога
+        /status — последняя задача и её результат
+        /status номер — открыть задачу из /tasks
+        Для сообщения с начальным / используйте //.
         """;
     private final TelegramClient client;
     private final OwnerIdentity identity;
@@ -47,6 +52,9 @@ class TelegramBot {
     private final long destination;
     private final Thread polling = Thread.ofVirtual().name("telegram-bot").unstarted(this::poll);
     private volatile boolean stopping;
+    // One authorized private chat, processed by the polling thread. Keep the menu stable across new requests.
+    private UUID menuConversation;
+    private List<UUID> menuTasks = List.of();
 
     TelegramBot(TelegramClient client, OwnerIdentity identity, ConversationService conversations, TaskService tasks,
             TelegramTasks telegram, ModelInfoService models) {
@@ -82,7 +90,7 @@ class TelegramBot {
                 if (Duration.between(lastUpdate, Instant.now()).toDays() >= 6) {
                     offset = null;
                 }
-                for (JsonNode update : client.updates(offset)) {
+                for (JsonNode update : client.updates(offset, telegram.waitingForResult(owner, destination))) {
                     var updateId = update.path("update_id");
                     if (!updateId.isIntegralNumber() || !updateId.canConvertToLong() || updateId.longValue() < 0
                             || updateId.longValue() == Long.MAX_VALUE) {
@@ -121,15 +129,24 @@ class TelegramBot {
                 || !text.isTextual() || text.textValue().isBlank()) {
             return;
         }
-        String reply;
         try {
-            reply = reply(update, chatId, text.textValue());
-        } catch (ContractException e) {
-            reply = e.getError().getCode() + ": " + e.getError().getMessage();
-        } catch (IllegalArgumentException e) {
-            reply = "Invalid command or request. Use /help.";
-        }
-        try {
+            String reply;
+            try {
+                String input = text.textValue();
+                if (!input.startsWith("/") || input.startsWith("//")) {
+                    UUID task = telegram.enqueue(owner, chatId, update, input.startsWith("//") ? input.substring(1) : input);
+                    if (task != null) {
+                        long messageId = client.sendWaiting(chatId);
+                        if (messageId > 0) telegram.rememberWaitingMessage(task, messageId);
+                    }
+                    return;
+                }
+                reply = command(input);
+            } catch (ContractException e) {
+                reply = e.getError().getMessage();
+            } catch (IllegalArgumentException e) {
+                reply = "Проверьте команду. Список команд доступен через /help.";
+            }
             client.send(chatId, reply);
         } catch (TelegramClient.Failure e) {
             LOG.warn("Telegram acknowledgement could not be sent");
@@ -139,7 +156,7 @@ class TelegramBot {
     void deliverResults() throws TelegramClient.Failure, InterruptedException {
         for (var delivery : telegram.due(owner, destination)) {
             try {
-                client.send(delivery.chatId(), format(tasks.get(owner, delivery.taskId())));
+                client.deliver(delivery.chatId(), delivery.waitingMessageId(), format(tasks.get(owner, delivery.taskId())));
                 telegram.sent(delivery);
             } catch (TelegramClient.Failure e) {
                 if (!e.retryable()) {
@@ -158,43 +175,118 @@ class TelegramBot {
         }
     }
 
-    private String reply(long update, long chat, String text) {
-        if (!text.startsWith("/")) {
-            var task = telegram.enqueue(owner, chat, update, text);
-            return "Task " + task.getId() + " • " + task.getStatus() + "\nConversation " + task.getConversationId();
-        }
+    private String command(String text) {
         var parts = text.strip().split("\\s+", 2);
         String arg = parts.length == 2 ? parts[1] : "";
         return switch (parts[0]) {
             case "/start", "/help" -> HELP;
             case "/model" -> models.current().getText();
-            case "/new" -> "Selected " + conversationLine(telegram.create(owner, arg.isBlank() ? "Telegram" : arg));
-            case "/use" -> "Selected " + conversationLine(telegram.select(owner, UUID.fromString(arg)));
-            case "/conversations" -> conversations.list(owner, FIRST_PAGE).getItems().stream()
-                .map(TelegramBot::conversationLine).collect(Collectors.joining("\n", "Conversations\n", ""));
-            case "/tasks" -> {
-                UUID conversation = telegram.current(owner).getId();
-                yield tasks.list(owner, conversation, FIRST_PAGE).getItems().stream()
-                    .map(task -> task.getId() + " • " + task.getStatus())
-                    .collect(Collectors.joining("\n", "Tasks in " + conversation + "\n", ""));
+            case "/new" -> "Выбран диалог " + conversationLine(telegram.create(owner, arg.isBlank() ? "Telegram" : arg));
+            case "/use", "/rename", "/delete" -> dialog(parts[0], arg);
+            case "/conversations" -> listDialogs(arg);
+            case "/tasks" -> taskMenu();
+            case "/status" -> status(arg);
+            default -> "Неизвестная команда. Введите /help.";
+        };
+    }
+
+    private String taskMenu() {
+        Long number = telegram.selectedNumber(owner);
+        if (number == null) return "Выберите диалог через /use или создайте его через /new.";
+        var conversation = conversations.byNumber(owner, number);
+        var rows = telegram.recent(owner, conversation.getId(), 20);
+        menuConversation = conversation.getId();
+        menuTasks = rows.stream().map(TelegramTasks.TaskSummary::id).toList();
+        if (rows.isEmpty()) return "В этом диалоге пока нет задач.";
+        var menu = new StringBuilder("Задачи диалога ").append(conversationLine(conversation));
+        for (int i = 0; i < rows.size(); i++) {
+            var row = rows.get(i);
+            menu.append("\n").append(i + 1).append(". ").append(row.preview()).append(" · ").append(label(row.status()));
+        }
+        return menu.append("\n\nОткрыть задачу → /status 1").toString();
+    }
+
+    private String status(String arg) {
+        // Keep links from older messages and the CLI working without displaying technical IDs.
+        if (arg.length() == 36) return format(tasks.get(owner, UUID.fromString(arg)));
+        Long number = telegram.selectedNumber(owner);
+        if (number == null) return "Выберите диалог через /use или создайте его через /new.";
+        UUID conversation = conversations.byNumber(owner, number).getId();
+        if (arg.isEmpty()) {
+            var latest = tasks.list(owner, conversation, new PageRequest(0, 1)).getItems();
+            return latest.isEmpty() ? "В этом диалоге пока нет задач." : format(latest.getFirst());
+        }
+        if (conversation.equals(menuConversation)) {
+            try {
+                int index = Integer.parseInt(arg);
+                if (index > 0 && index <= menuTasks.size()) return format(tasks.get(owner, menuTasks.get(index - 1)));
+            } catch (NumberFormatException ignored) {
+                // Show the same hint for invalid and out-of-range numbers.
             }
-            case "/status" -> format(tasks.get(owner, UUID.fromString(arg)));
+        }
+        return "Выберите номер из списка /tasks. Например, /status 1.";
+    }
+
+    private String listDialogs(String arg) {
+        int offset = arg.isEmpty() ? 0 : Integer.parseInt(arg);
+        var page = conversations.list(owner, new PageRequest(offset, 20));
+        if (page.getItems().isEmpty()) return "Список пуст. Создайте диалог через /new.";
+        Long selected = telegram.selectedNumber(owner);
+        String lines = page.getItems().stream()
+            .map(c -> conversationLine(c) + (selected != null && selected == c.getNumber() ? "  ← текущий" : ""))
+            .collect(Collectors.joining("\n"));
+        return lines + (page.isHasMore() ? "\nДальше → /conversations " + (offset + page.getItems().size()) : "");
+    }
+
+    private String dialog(String command, String arg) {
+        DialogCommand action;
+        try {
+            action = DialogCommand.parse(command, arg);
+        } catch (IllegalArgumentException invalid) {
+            return invalid.getMessage();
+        }
+        long number = action.number();
+        return switch (command) {
+            case "/use" -> "Выбран диалог " + conversationLine(telegram.select(owner, number));
+            case "/rename" -> "Диалог №" + number + " переименован в «"
+                + conversations.rename(owner, number, action.title()).getTitle() + "».";
+            case "/delete" -> {
+                if (!action.confirmed()) yield action.confirmation(conversations.byNumber(owner, number).getTitle());
+                conversations.delete(owner, number);
+                yield "Диалог №" + number + " удалён.";
+            }
             default -> HELP;
         };
     }
 
     private static String conversationLine(Conversation conversation) {
-        return conversation.getId() + " • " + conversation.getTitle();
+        return "№" + conversation.getNumber() + " «" + conversation.getTitle() + "»";
+    }
+
+    private static String label(TaskStatus status) {
+        return switch (status) {
+            case QUEUED -> "Ожидает";
+            case RUNNING -> "В работе";
+            case SUCCEEDED -> "Готово";
+            case FAILED -> "Ошибка";
+        };
     }
 
     private static String format(TaskView task) {
-        String header = "Task " + task.getId() + " • " + task.getStatus();
         if (task.getStatus() == TaskStatus.SUCCEEDED) {
-            return header + "\n" + task.getAnswer();
+            return task.getAnswer().isBlank() ? "Задача выполнена." : task.getAnswer();
         }
         if (task.getStatus() == TaskStatus.FAILED) {
-            return header + "\n" + task.getError().getCode() + ": " + task.getError().getMessage();
+            return switch (task.getError().getCode()) {
+                case INTERRUPTED -> "Выполнение прервано. Проверьте результат перед повтором.";
+                case RATE_LIMITED -> "Слишком много запросов. Попробуйте позже.";
+                case BUDGET_EXCEEDED -> "Лимит модели исчерпан. Проверьте доступный лимит.";
+                case LLM_UNAVAILABLE, LLM_PROTOCOL_ERROR -> "Не удалось получить ответ от модели. Попробуйте позже.";
+                case TIMEOUT, DEADLINE_EXCEEDED -> "Время ожидания истекло. Проверьте результат перед повтором.";
+                case CONTEXT_OVERFLOW -> "Диалог слишком длинный. Начните новый через /new.";
+                default -> "Не удалось выполнить задачу. " + task.getError().getMessage();
+            };
         }
-        return header;
+        return "Жду ответ…";
     }
 }

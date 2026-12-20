@@ -1,6 +1,7 @@
 package com.aiassistant.cli;
 
 import com.aiassistant.cli.AssistantCli.CliFailure;
+import com.aiassistant.interfaces.DialogCommand;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 
@@ -25,7 +26,9 @@ final class InteractiveChat {
         Просто напишите сообщение и нажмите Enter. Для текста с начальным / используйте //.
         /new [название]    Создать и выбрать диалог
         /conversations     Показать диалоги, включая Telegram
-        /use номер|UUID    Выбрать диалог из списка или по ID
+        /use номер         Выбрать диалог
+        /rename № название Переименовать диалог
+        /delete номер      Удалить диалог с подтверждением
         /history           Показать переписку
         /tasks             Показать задачи текущего диалога
         /status [№|UUID]   Проверить задачу и получить ответ (по умолчанию последнюю)
@@ -37,9 +40,8 @@ final class InteractiveChat {
     private final Api api;
     private final BufferedReader input;
     private final PrintWriter out;
-    private final List<UUID> conversations = new ArrayList<>();
     private final List<UUID> tasks = new ArrayList<>();
-    private UUID selected;
+    private Long selected;
     private UUID lastTask;
 
     InteractiveChat(Api api, BufferedReader input, PrintWriter out) {
@@ -86,12 +88,7 @@ final class InteractiveChat {
             case "/tasks" -> list("tasks", arg);
             case "/history" -> list("messages", arg);
             case "/reminders" -> list("reminders", arg);
-            case "/use" -> {
-                UUID id = resolve(arg, conversations, "/conversations");
-                // Validate ownership before replacing the current selection.
-                api.request(paged("conversations/" + id + "/tasks", 0, 1), null, null);
-                select(id);
-            }
+            case "/use", "/rename", "/delete" -> dialog(parts[0], arg);
             case "/status" -> {
                 UUID id = arg.isEmpty() ? lastTask : resolve(arg, tasks, "/tasks");
                 if (id == null) throw new CliFailure("Выберите задачу через /tasks или укажите её UUID.");
@@ -103,14 +100,53 @@ final class InteractiveChat {
 
     private void create(String title) throws IOException, InterruptedException {
         var data = JsonNodeFactory.instance.objectNode().put("title", title);
-        select(idOf(api.request("conversations", data, null)));
+        select(api.request("conversations", data, null));
     }
 
-    private void select(UUID id) {
-        selected = id;
+    private void dialog(String command, String arg) throws IOException, InterruptedException {
+        DialogCommand action;
+        try {
+            action = DialogCommand.parse(command, arg);
+        } catch (IllegalArgumentException invalid) {
+            throw new CliFailure(invalid.getMessage());
+        }
+        String path = "conversations/" + action.number();
+        switch (command) {
+            case "/use" -> select(api.request(path, null, null));
+            case "/rename" -> {
+                var data = JsonNodeFactory.instance.objectNode().put("title", action.title());
+                var result = api.request(path + "/rename", data, null);
+                out.println("Диалог №" + action.number() + " переименован в «" + result.path("title").asText() + "».");
+            }
+            case "/delete" -> {
+                if (!action.confirmed()) {
+                    out.println(action.confirmation(api.request(path, null, null).path("title").asText()));
+                    return;
+                }
+                api.request(path + "/delete?confirm=true", JsonNodeFactory.instance.objectNode(), null);
+                if (selected != null && selected == action.number()) clearSelection();
+                out.println("Диалог №" + action.number() + " удалён.");
+            }
+        }
+    }
+
+    private void clearSelection() {
+        selected = null;
         lastTask = null;
         tasks.clear();
-        out.println("Выбран диалог " + id);
+    }
+
+    private void select(JsonNode dialog) {
+        long number = numberOf(dialog);
+        clearSelection();
+        selected = number;
+        out.println("Выбран диалог №" + number + " «" + dialog.path("title").asText() + "».");
+    }
+
+    private static long numberOf(JsonNode dialog) {
+        long number = dialog.path("number").asLong();
+        if (number <= 0) throw new CliFailure("Нет номера диалога. Обновите бэкенд.");
+        return number;
     }
 
     private void send(String text) throws IOException, InterruptedException {
@@ -119,7 +155,7 @@ final class InteractiveChat {
         UUID key = UUID.randomUUID();
         JsonNode task;
         try {
-            task = api.request("conversations/" + selected + "/tasks", data, key);
+            task = selectedRequest("conversations/" + selected + "/tasks", data, key);
         } catch (IOException e) {
             out.println("Проверьте /tasks перед повтором. Ключ отправки " + key);
             throw e;
@@ -141,6 +177,16 @@ final class InteractiveChat {
             task = api.request("tasks/" + lastTask, null, null);
         }
         show(task);
+    }
+
+    private JsonNode selectedRequest(String path, JsonNode body, UUID key) throws IOException, InterruptedException {
+        try {
+            return api.request(path, body, key);
+        } catch (CliFailure failure) {
+            if (failure.status != 404) throw failure;
+            clearSelection();
+            throw new CliFailure("Диалог больше недоступен. Выберите другой через /use или создайте новый через /new.");
+        }
     }
 
     private static boolean pending(JsonNode task) {
@@ -173,19 +219,19 @@ final class InteractiveChat {
         } catch (NumberFormatException e) {
             throw new CliFailure("Укажите смещение от нуля или введите " + command + " без аргументов.");
         }
-        var page = api.request(paged(path, offset, 20), null, null);
+        String query = paged(path, offset, 20);
+        var page = kind.equals("tasks") || kind.equals("messages")
+                ? selectedRequest(query, null, null) : api.request(query, null, null);
         var items = page.path("items");
         if (!items.isArray()) throw new CliFailure("Сервер не вернул список.");
-        if (kind.equals("conversations")) conversations.clear();
         if (kind.equals("tasks")) tasks.clear();
         if (items.isEmpty()) out.println("Список пуст.");
         for (var item : items) {
             switch (kind) {
                 case "conversations" -> {
-                    UUID id = idOf(item);
-                    conversations.add(id);
-                    out.printf("%d. %s%s  %s%n", conversations.size(), id.equals(selected) ? "* " : "",
-                            item.path("title").asText(), id);
+                    long number = numberOf(item);
+                    out.printf("%d. %s%s%n", number, item.path("title").asText(),
+                            selected != null && selected == number ? "  ← текущий" : "");
                 }
                 case "tasks" -> {
                     UUID id = idOf(item);
@@ -200,7 +246,7 @@ final class InteractiveChat {
                         item.path("nextAt").asText(""), item.path("text").asText());
             }
         }
-        if (!conversations.isEmpty() && kind.equals("conversations")) out.println("Выбрать диалог → /use 1");
+        if (!items.isEmpty() && kind.equals("conversations")) out.println("Выбрать диалог → /use " + numberOf(items.get(0)));
         if (!tasks.isEmpty() && kind.equals("tasks")) out.println("Открыть задачу → /status 1");
         if (page.path("hasMore").asBoolean()) out.println("Дальше → " + command + " " + (offset + items.size()));
     }

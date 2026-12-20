@@ -57,7 +57,11 @@ class JdbcTaskService implements TaskService {
             throw error(ErrorCode.INVALID_ARGUMENT, "Invalid task text or idempotency key");
         }
         UUID conversationId = request.getConversationId();
-        conversations.get(ownerId, conversationId);
+        if (db.queryForList("""
+                SELECT id FROM conversations WHERE owner_id = ? AND id = ? AND deleted_at IS NULL FOR KEY SHARE
+                """, UUID.class, ownerId, conversationId).isEmpty()) {
+            throw error(ErrorCode.NOT_FOUND, "Диалог не найден.");
+        }
         var inserted = db.query("""
             INSERT INTO tasks (id, owner_id, conversation_id, workspace_id, source, idempotency_key, text, trace_id)
             SELECT ?, owner_id, id, workspace_id, ?, ?, ?, ?
@@ -83,7 +87,10 @@ class JdbcTaskService implements TaskService {
 
     @Override
     public TaskView get(UUID ownerId, UUID taskId) {
-        return db.query("SELECT * FROM tasks WHERE owner_id = ? AND id = ?", this::view, ownerId, taskId)
+        return db.query("""
+            SELECT t.* FROM tasks t JOIN conversations c ON c.id = t.conversation_id
+            WHERE t.owner_id = ? AND t.id = ? AND c.deleted_at IS NULL
+            """, this::view, ownerId, taskId)
             .stream().findFirst().orElseThrow(() -> error(ErrorCode.NOT_FOUND, "Task not found"));
     }
 
