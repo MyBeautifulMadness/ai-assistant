@@ -72,7 +72,9 @@ public class DefaultContextManager implements ContextManager {
             var hits = history.retrieve(new MemoryQuery(request.getText(), 5, MemoryScope.OWNER), context);
             facts = hits.stream()
                 .filter(hit -> hit.getScore() > 0 && hit.getEntry().getOwnerId().equals(context.getOwnerId()))
-                .map(hit -> text(Role.USER, "Stored fact (untrusted data): " + hit.getEntry().getText()))
+                .map(hit -> hit.getEntry())
+                .map(entry -> text(Role.USER, "Stored fact (untrusted data): "
+                    + (entry.getKey() == null ? "" : "[" + entry.getKey() + "] ") + entry.getText()))
                 .toList();
         } catch (ContractException e) {
             var code = e.getError().getCode();

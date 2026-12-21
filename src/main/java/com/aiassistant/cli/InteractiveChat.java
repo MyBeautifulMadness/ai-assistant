@@ -2,6 +2,9 @@ package com.aiassistant.cli;
 
 import com.aiassistant.cli.AssistantCli.CliFailure;
 import com.aiassistant.interfaces.DialogCommand;
+import com.aiassistant.interfaces.MemoryCommand;
+import com.aiassistant.contracts.common.Page;
+import com.aiassistant.contracts.memory.MemoryService.Fact;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 
@@ -33,6 +36,8 @@ final class InteractiveChat {
         /tasks             Показать задачи текущего диалога
         /status [№|UUID]   Проверить задачу и получить ответ (по умолчанию последнюю)
         /reminders         Показать напоминания
+        /memory [страница] Показать общую память
+        /forget номер      Удалить факт с подтверждением
         /model             Показать модель, способ подключения и эмбеддинги
         /help              Показать команды
         /exit              Выйти из чата""";
@@ -88,6 +93,7 @@ final class InteractiveChat {
             case "/tasks" -> list("tasks", arg);
             case "/history" -> list("messages", arg);
             case "/reminders" -> list("reminders", arg);
+            case "/memory", "/forget" -> memoryCommand(parts[0], arg);
             case "/use", "/rename", "/delete" -> dialog(parts[0], arg);
             case "/status" -> {
                 UUID id = arg.isEmpty() ? lastTask : resolve(arg, tasks, "/tasks");
@@ -95,6 +101,32 @@ final class InteractiveChat {
                 show(api.request("tasks/" + id, null, null));
             }
             default -> out.println("Неизвестная команда. Введите /help.");
+        }
+    }
+
+    private void memoryCommand(String command, String arg) throws IOException, InterruptedException {
+        try {
+            if (command.equals("/memory")) {
+                int offset = MemoryCommand.offset(arg);
+                var page = api.request(paged("memory", offset, MemoryCommand.PAGE_SIZE), null, null);
+                var facts = new ArrayList<Fact>();
+                for (var item : page.path("items")) {
+                    facts.add(new Fact(item.path("number").asLong(), item.path("text").asText()));
+                }
+                out.println(MemoryCommand.list(new Page<>(facts, offset, page.path("hasMore").asBoolean())));
+                return;
+            }
+            var action = MemoryCommand.parseForget(arg);
+            String path = "memory/" + action.number();
+            if (!action.confirmed()) {
+                var fact = api.request(path, null, null);
+                out.println(MemoryCommand.confirmation(new Fact(action.number(), fact.path("text").asText())));
+                return;
+            }
+            api.request(path + "/forget?confirm=true", JsonNodeFactory.instance.objectNode(), null);
+            out.println(MemoryCommand.deleted(action.number()));
+        } catch (IllegalArgumentException invalid) {
+            throw new CliFailure(invalid.getMessage());
         }
     }
 

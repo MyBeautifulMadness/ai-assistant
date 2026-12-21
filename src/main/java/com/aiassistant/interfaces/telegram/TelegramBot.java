@@ -5,11 +5,13 @@ import com.aiassistant.contracts.common.ContractException;
 import com.aiassistant.contracts.common.PageRequest;
 import com.aiassistant.contracts.memory.Conversation;
 import com.aiassistant.contracts.memory.ConversationService;
+import com.aiassistant.contracts.memory.MemoryService;
 import com.aiassistant.contracts.task.TaskService;
 import com.aiassistant.contracts.task.TaskStatus;
 import com.aiassistant.contracts.task.TaskView;
 import com.aiassistant.gateway.ModelInfoService;
 import com.aiassistant.interfaces.DialogCommand;
+import com.aiassistant.interfaces.MemoryCommand;
 import com.fasterxml.jackson.databind.JsonNode;
 import jakarta.annotation.PreDestroy;
 import org.slf4j.Logger;
@@ -32,6 +34,8 @@ class TelegramBot {
     private static final String HELP = """
         Отправьте сообщение или выберите команду.
         /model — показать модель, способ подключения и эмбеддинги
+        /memory [страница] — факты из общей памяти
+        /forget номер — удалить факт с подтверждением
         /new [название] — создать и выбрать диалог
         /conversations — список диалогов
         /use номер — выбрать диалог
@@ -48,6 +52,7 @@ class TelegramBot {
     private final TaskService tasks;
     private final TelegramTasks telegram;
     private final ModelInfoService models;
+    private final MemoryService memory;
     private final UUID owner;
     private final long destination;
     private final Thread polling = Thread.ofVirtual().name("telegram-bot").unstarted(this::poll);
@@ -57,7 +62,8 @@ class TelegramBot {
     private List<UUID> menuTasks = List.of();
 
     TelegramBot(TelegramClient client, OwnerIdentity identity, ConversationService conversations, TaskService tasks,
-            TelegramTasks telegram, ModelInfoService models) {
+            TelegramTasks telegram, ModelInfoService models, MemoryService memory) {
+        this.memory = memory;
         this.client = client;
         this.identity = identity;
         this.conversations = conversations;
@@ -181,6 +187,7 @@ class TelegramBot {
         return switch (parts[0]) {
             case "/start", "/help" -> HELP;
             case "/model" -> models.current().getText();
+            case "/memory", "/forget" -> memoryCommand(parts[0], arg);
             case "/new" -> "Выбран диалог " + conversationLine(telegram.create(owner, arg.isBlank() ? "Telegram" : arg));
             case "/use", "/rename", "/delete" -> dialog(parts[0], arg);
             case "/conversations" -> listDialogs(arg);
@@ -188,6 +195,21 @@ class TelegramBot {
             case "/status" -> status(arg);
             default -> "Неизвестная команда. Введите /help.";
         };
+    }
+
+    private String memoryCommand(String command, String arg) {
+        try {
+            if (command.equals("/memory")) {
+                return MemoryCommand.list(memory.facts(owner,
+                    new PageRequest(MemoryCommand.offset(arg), MemoryCommand.PAGE_SIZE)));
+            }
+            var action = MemoryCommand.parseForget(arg);
+            if (!action.confirmed()) return MemoryCommand.confirmation(memory.fact(owner, action.number()));
+            memory.forget(owner, action.number());
+            return MemoryCommand.deleted(action.number());
+        } catch (IllegalArgumentException invalid) {
+            return invalid.getMessage();
+        }
     }
 
     private String taskMenu() {

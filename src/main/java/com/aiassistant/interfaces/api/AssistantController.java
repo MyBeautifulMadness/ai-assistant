@@ -4,6 +4,7 @@ import com.aiassistant.contracts.common.Page;
 import com.aiassistant.contracts.common.PageRequest;
 import com.aiassistant.contracts.memory.Conversation;
 import com.aiassistant.contracts.memory.ConversationService;
+import com.aiassistant.contracts.memory.MemoryService;
 import com.aiassistant.contracts.reminder.Reminder;
 import com.aiassistant.contracts.reminder.ReminderService;
 import com.aiassistant.contracts.task.Channel;
@@ -27,6 +28,7 @@ import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.ResponseStatus;
 import org.springframework.web.bind.annotation.RestController;
 
+import java.util.Map;
 import java.util.UUID;
 import java.util.function.Function;
 
@@ -37,8 +39,11 @@ class AssistantController {
     private final TaskService tasks;
     private final ReminderService reminders;
     private final ModelInfoService models;
+    private final MemoryService memory;
 
-    AssistantController(ConversationService conversations, TaskService tasks, ReminderService reminders, ModelInfoService models) {
+    AssistantController(ConversationService conversations, TaskService tasks, ReminderService reminders,
+            ModelInfoService models, MemoryService memory) {
+        this.memory = memory;
         this.conversations = conversations;
         this.tasks = tasks;
         this.reminders = reminders;
@@ -48,6 +53,25 @@ class AssistantController {
     @GetMapping("/model")
     ModelInfoService.Info model() {
         return models.current();
+    }
+
+    @GetMapping("/memory")
+    Page<MemoryService.Fact> memory(@AuthenticationPrincipal UUID owner,
+            @RequestParam(defaultValue = "0") int offset, @RequestParam(defaultValue = "10") int limit) {
+        return memory.facts(owner, new PageRequest(offset, limit));
+    }
+
+    @GetMapping("/memory/{number}")
+    MemoryService.Fact fact(@AuthenticationPrincipal UUID owner, @PathVariable long number) {
+        return memory.fact(owner, number);
+    }
+
+    @PostMapping("/memory/{number}/forget")
+    Map<String, Long> forget(@AuthenticationPrincipal UUID owner, @PathVariable long number,
+            @RequestParam boolean confirm) {
+        if (!confirm) throw new IllegalArgumentException("Confirmation required");
+        memory.forget(owner, number);
+        return Map.of("number", number);
     }
 
     @PostMapping("/conversations")

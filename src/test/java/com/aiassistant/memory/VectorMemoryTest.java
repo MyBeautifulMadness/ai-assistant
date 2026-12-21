@@ -27,6 +27,72 @@ import static org.mockito.Mockito.*;
 class VectorMemoryTest {
     @Test
     @EnabledIfEnvironmentVariable(named = "C_VECTOR_TEST_DB_URL", matches = "jdbc:postgresql:.+")
+    void upgradesOldFactsAndCombinesLexicalAndSemanticRecallWithoutMixingOwners() {
+        String schema = "hybrid_" + UUID.randomUUID().toString().replace("-", "");
+        String url = System.getenv("C_VECTOR_TEST_DB_URL");
+        String password = System.getenv("C_VECTOR_TEST_DB_PASSWORD");
+        var admin = new JdbcTemplate(new DriverManagerDataSource(url, "postgres", password));
+        admin.execute("CREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA public");
+        admin.execute("CREATE SCHEMA " + schema);
+        try {
+            var source = new DriverManagerDataSource(url + "?currentSchema=" + schema + ",public", "postgres", password);
+            Flyway.configure().dataSource(source).defaultSchema(schema).target("010").load().migrate();
+            var db = new JdbcTemplate(source);
+            var first = task(db, UUID.randomUUID());
+            var second = task(db, first.getOwnerId());
+            var other = task(db, UUID.randomUUID());
+            UUID oldId = UUID.randomUUID();
+            db.update("""
+                INSERT INTO memory_entries (id, owner_id, source_conversation_id, source_task_id, text, embedding_model, embedding)
+                VALUES (?, ?, ?, ?, 'Живу в Томске', 'old', array_fill(1::real, ARRAY[1536])::vector)
+                """, oldId, first.getOwnerId(), first.getConversationId(), first.getTaskId());
+            Flyway.configure().dataSource(source).defaultSchema(schema).load().migrate();
+            var json = new ObjectMapper();
+            var llm = mock(LlmClient.class);
+            var vector = new ArrayList<>(Collections.nCopies(1536, 0.0));
+            vector.set(0, 1.0);
+            when(llm.embed(any(), any())).thenReturn(new EmbeddingResponse("new", List.of(vector), null));
+            var memory = new JdbcMemoryService(new JdbcMessageHistory(db, json), db, llm, "new", 1536);
+            var owner = first.getOwnerId();
+            assertThat(memory.fact(owner, 1).text()).isEqualTo("Живу в Томске");
+            assertThat(memory.retrieve(new MemoryQuery("Томск", 1, MemoryScope.OWNER), second))
+                .extracting(hit -> hit.getEntry().getId()).containsExactly(oldId);
+            assertThat(memory.remember("Живу в Москве", "user.city", "Живу в Томске", second).getId()).isEqualTo(oldId);
+            assertThat(memory.remember("Живу в Казани", "user.city", null, first).getId()).isEqualTo(oldId);
+            assertThatThrownBy(() -> memory.remember("Неверно", "user.city", "Живу в Москве", first))
+                .isInstanceOfSatisfying(ContractException.class, e -> assertThat(e.getError().getCode()).isEqualTo(ErrorCode.CONFLICT));
+            memory.remember("Живу в Омске", "user.city", null, other);
+            var project = memory.remember("Проект Орион", first);
+            assertThat(memory.remember("  Проект Орион  ", first).getId()).isEqualTo(project.getId());
+            memory.remember("Проект Вега", second);
+            var page = memory.facts(owner, new PageRequest(0, 2));
+            assertThat(page.isHasMore()).isTrue();
+            assertThat(page.getItems()).extracting(MemoryService.Fact::text).containsExactly("Проект Вега", "Проект Орион");
+            assertThat(memory.facts(owner, new PageRequest(2, 2)).getItems())
+                .containsExactly(new MemoryService.Fact(1, "Живу в Казани"));
+            assertThatThrownBy(() -> memory.fact(other.getOwnerId(), 1)).isInstanceOf(ContractException.class);
+            assertThatThrownBy(() -> memory.forget(other.getOwnerId(), 1)).isInstanceOf(ContractException.class);
+            // Identical vectors: lexical evidence must promote the older result.
+            var query = new MemoryQuery("Орион", 1, MemoryScope.OWNER);
+            assertThat(memory.retrieve(query, second).getFirst().getEntry().getText()).isEqualTo("Проект Орион");
+            when(llm.embed(any(), any())).thenThrow(new ContractException(new ErrorInfo(ErrorCode.LLM_UNAVAILABLE, "offline", true)));
+            assertThat(memory.retrieve(query, second)).extracting(h -> h.getEntry().getText()).containsExactly("Проект Орион");
+            assertThat(memory.retrieve(new MemoryQuery("Орион", 5, MemoryScope.CONVERSATION), second)).isEmpty();
+            assertThat(memory.retrieve(new MemoryQuery("Москва", 5, MemoryScope.OWNER), second)).isEmpty();
+            assertThatThrownBy(() -> memory.remember("Живу в Перми", "user.city", null, first))
+                .isInstanceOf(ContractException.class);
+            assertThat(memory.fact(owner, 1).text()).isEqualTo("Живу в Казани");
+            memory.forget(owner, 1);
+            assertThat(memory.retrieve(new MemoryQuery("Казань", 5, MemoryScope.OWNER), second)).isEmpty();
+            assertThat(memory.facts(other.getOwnerId(), new PageRequest(0, 10)).getItems())
+                .extracting(MemoryService.Fact::text).containsExactly("Живу в Омске");
+        } finally {
+            admin.execute("DROP SCHEMA " + schema + " CASCADE");
+        }
+    }
+
+    @Test
+    @EnabledIfEnvironmentVariable(named = "C_VECTOR_TEST_DB_URL", matches = "jdbc:postgresql:.+")
     void recallsRankedFactsAcrossConversationsOfOneOwner() {
         String schema = "memory_" + UUID.randomUUID().toString().replace("-", "");
         String url = System.getenv("C_VECTOR_TEST_DB_URL");

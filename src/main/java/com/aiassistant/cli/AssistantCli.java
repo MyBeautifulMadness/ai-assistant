@@ -152,6 +152,19 @@ public final class AssistantCli implements Callable<Integer> {
         return print(request("conversations/" + number + "/delete?confirm=true", json.createObjectNode(), null));
     }
 
+    @Command(name = "memory", description = "List shared facts.")
+    int memory(@Option(names = "--offset", defaultValue = "0") int offset,
+            @Option(names = "--limit", defaultValue = "10") int limit) throws IOException, InterruptedException {
+        return print(request(paged("memory", offset, limit), null, null));
+    }
+
+    @Command(name = "forget", description = "Forget one shared fact, keeping conversation history.")
+    int forget(@Parameters(paramLabel = "NUMBER") long number,
+            @Option(names = "--confirm", required = true) boolean confirm) throws IOException, InterruptedException {
+        if (!confirm || number < 1) throw new CliFailure("Укажите номер факта и --confirm.");
+        return print(request("memory/" + number + "/forget?confirm=true", json.createObjectNode(), null));
+    }
+
     @Command(name = "reminders", description = "List your reminders.")
     int reminders(@Option(names = "--offset", defaultValue = "0") int offset,
             @Option(names = "--limit", defaultValue = "20") int limit) throws IOException, InterruptedException {

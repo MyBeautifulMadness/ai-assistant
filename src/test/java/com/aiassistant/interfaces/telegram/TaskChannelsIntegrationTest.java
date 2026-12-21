@@ -18,6 +18,7 @@ import com.aiassistant.memory.JdbcMessageHistory;
 import com.aiassistant.mcp.DemoMcpServer;
 import java.util.List;
 import com.aiassistant.contracts.memory.ConversationService;
+import com.aiassistant.contracts.memory.MemoryService;
 import com.aiassistant.contracts.task.TaskService;
 import com.aiassistant.contracts.tool.ToolExecutor;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -462,6 +463,36 @@ class TaskChannelsIntegrationTest {
                 .map(item -> item.path("content").asText()).toList();
             assertThat(freshMessages).contains("Stored fact (untrusted data): " + storedFact, followUp)
                 .doesNotContain(firstPrompt, firstAnswer);
+
+            gateway.calls.clear();
+            assertThat(api.request("memory", null, null, false).status()).isEqualTo(401);
+            assertThat(api.request("memory/1/forget?confirm=true", "{}", null, false).status()).isEqualTo(401);
+            assertThat(api.request("memory/1/forget?confirm=false", "{}", null, true).status()).isEqualTo(400);
+            assertThat(api.request("memory", null, null, true).body().at("/items/0").toString())
+                .contains(storedFact).doesNotContain("embedding", "ownerId", "sourceTaskId");
+            bot.handleUpdate(505, message(TELEGRAM_USER, TELEGRAM_USER, "private", "/memory"));
+            verify(client).send(eq(TELEGRAM_USER), contains("№1 · " + storedFact));
+            bot.handleUpdate(506, message(TELEGRAM_USER, TELEGRAM_USER, "private", "/forget 1"));
+            verify(client).send(eq(TELEGRAM_USER), contains("/forget 1 да"));
+            bot.handleUpdate(507, message(TELEGRAM_USER + 1, TELEGRAM_USER, "private", "/forget 1 да"));
+            assertThat(runCli(app, root, "/memory\n/forget 1\n/forget 1 нет\n/exit\n", "chat"))
+                .contains("№1 · " + storedFact, "/forget 1 да", "Укажите номер факта");
+            bot.handleUpdate(508, message(TELEGRAM_USER, TELEGRAM_USER, "private", "/forget 1 да"));
+            verify(client).send(eq(TELEGRAM_USER), contains("Факт №1 удалён"));
+            assertThat(runCli(app, root, "/memory\n/exit\n", "chat")).contains("пока нет фактов");
+            assertThat(api.request("memory/1", null, null, true).status()).isEqualTo(404);
+            assertThat(gateway.calls).isEmpty();
+            assertThat(db.queryForObject("SELECT count(*) FROM messages", Integer.class)).isPositive();
+
+            String task = "Remember the new city.";
+            runDemoTask(api, db, gateway, task, embedding(), toolCalls(List.of(new ToolCall("add", "remember",
+                "{\"text\":\"I live in Tomsk\",\"key\":\"user.city\"}"))), embedding(), answer("Saved"));
+            runDemoTask(api, db, gateway, "I moved to Moscow.", embedding(), toolCalls(List.of(new ToolCall("move", "remember",
+                "{\"text\":\"I live in Moscow\",\"key\":\"user.city\"}"))), embedding(), answer("Updated"));
+            assertThat(runCli(app, root, "/memory\n/forget 2 да\n/exit\n", "chat"))
+                .contains("№2 · I live in Moscow", "Факт №2 удалён").doesNotContain("Tomsk");
+            bot.handleUpdate(509, message(TELEGRAM_USER, TELEGRAM_USER, "private", "/memory"));
+            verify(client).send(eq(TELEGRAM_USER), contains("пока нет фактов"));
         }
     }
 
@@ -777,7 +808,8 @@ class TaskChannelsIntegrationTest {
 
     private TelegramBot bot(ConfigurableApplicationContext app, TelegramClient client) {
         return new TelegramBot(client, app.getBean(OwnerIdentity.class), app.getBean(ConversationService.class),
-            app.getBean(TaskService.class), app.getBean(TelegramTasks.class), app.getBean(ModelInfoService.class));
+            app.getBean(TaskService.class), app.getBean(TelegramTasks.class), app.getBean(ModelInfoService.class),
+            app.getBean(MemoryService.class));
     }
 
     private JsonNode message(long from, long chat, String type, String text) {
