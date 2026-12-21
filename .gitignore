@@ -1,4 +1,5 @@
 target/
+/.local-server/
 .idea/
 *.iml
 .vscode/
