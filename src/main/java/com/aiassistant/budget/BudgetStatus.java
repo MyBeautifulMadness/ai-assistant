@@ -1,6 +1,8 @@
 package com.aiassistant.budget;
 
+import com.aiassistant.contracts.llm.ChatRequest.Purpose;
 import com.aiassistant.host.HostSchedule;
+
 import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.time.Duration;
@@ -31,26 +33,58 @@ public record BudgetStatus(LocalDate day, String zone, Instant resetsAt, BigDeci
                 + (extraReserveUntil == null ? "" : "\nВ том числе вне расписания " + usd(extraOwnerReserveUsd)
                         + " до " + time(extraReserveUntil))
                 + "\nФону доступно до " + usd(backgroundAvailableUsd)
+                + "\nОстаток фоновой квоты " + getBackgroundPercent().toPlainString() + "% · " + switch (getRoutingMode()) {
+                    case NORMAL -> "выбор по задаче";
+                    case SOL_ONLY -> "только Sol";
+                    case STOP -> "фон остановлен, осталось менее 3%";
+                }
                 + "\nОбновление в " + resetsAt.atZone(ZoneId.of(zone)).toLocalTime()
                 + "\nФон по расписанию · " + time(hostWindow.opens()) + " — " + time(hostWindow.cutoff())
                 + (hostWindow.accepts(evaluatedAt) ? "" : "\nПауза по расписанию до " + time(nextHostStart))
                 + (blocked ? "\nВызовы приостановлены. Проверьте тарифы." : "")
                 + (ownerBusy ? "\nФон на паузе, есть поручение владельца." : "")
                 + (subscription == null ? "" : "\n\n" + subscription.describe()
-                        + "\nФон Astra · " + astraDecision());
+                        + "\nФон Astra · " + planDecision(ModelTariff.ASTRA)
+                        + "\nФон Sol · " + planDecision(ModelTariff.SOL));
+    }
+
+    public PlanRouting.Mode getRoutingMode() {
+        return PlanRouting.mode(backgroundAvailableUsd, backgroundCommittedUsd);
+    }
+
+    public BigDecimal getBackgroundPercent() {
+        BigDecimal total = backgroundAvailableUsd.add(backgroundCommittedUsd);
+        return total.signum() == 0 ? ZERO : backgroundAvailableUsd.movePointRight(2)
+                .divide(total, 2, RoundingMode.DOWN).stripTrailingZeros();
+    }
+
+    public boolean allowsPlan(Purpose purpose) {
+        return isPlanAllowed(PlanRouting.tariff(purpose, this));
     }
 
     public boolean isAstraBackgroundAllowed() {
+        return isPlanAllowed(ModelTariff.ASTRA);
+    }
+
+    public boolean isSolBackgroundAllowed() {
+        return isPlanAllowed(ModelTariff.SOL);
+    }
+
+    private boolean isPlanAllowed(ModelTariff tariff) {
         return hostWindow.accepts(evaluatedAt) && subscription != null && subscription.ready() && !ownerBusy && !blocked
-                && backgroundAvailableUsd.compareTo(ModelTariff.ASTRA.maximum(1, 0)) >= 0
+                && getRoutingMode() != PlanRouting.Mode.STOP
+                && (tariff == ModelTariff.SOL || getRoutingMode() == PlanRouting.Mode.NORMAL)
+                && backgroundAvailableUsd.compareTo(tariff.shortRequestReserve()) >= 0
                 && !evaluatedAt.isBefore(nextBackgroundAt);
     }
 
-    private String astraDecision() {
+    private String planDecision(ModelTariff tariff) {
+        if (getRoutingMode() == PlanRouting.Mode.STOP) return "остановлен";
+        if (tariff == ModelTariff.ASTRA && getRoutingMode() == PlanRouting.Mode.SOL_ONLY) return "остаток ниже 10%";
         if (!hostWindow.accepts(evaluatedAt)) return "вне рабочего интервала";
         if (ownerBusy) return "приоритет владельца";
         if (blocked) return "проверьте тарифы";
-        BigDecimal maximum = ModelTariff.ASTRA.maximum(1, 0);
+        BigDecimal maximum = tariff.shortRequestReserve();
         if (backgroundAvailableUsd.compareTo(maximum) < 0) return "для вызова нужно " + usd(maximum);
         if (evaluatedAt.isBefore(nextBackgroundAt)) return "суточный график до " + time(nextBackgroundAt);
         return subscription.explanation(ZoneId.of(zone));

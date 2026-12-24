@@ -1,7 +1,7 @@
 package com.aiassistant.gateway;
 
+import com.aiassistant.budget.PlanRouting;
 import com.aiassistant.contracts.llm.ModelIdentity;
-
 import com.fasterxml.jackson.databind.JsonNode;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
@@ -68,6 +68,9 @@ public final class ModelInfoService implements ModelIdentity {
         if (model.startsWith("chatgpt_plan/gpt-")) {
             String id = model.substring("chatgpt_plan/".length());
             String name = id.equals("gpt-6.3-astra") ? "GPT-6.3 Astra" : id;
+            if (PlanRouting.supported(model, route(routes, PlanRouting.SOL_ALIAS))) {
+                name = "GPT-6.3 Astra и GPT-6.2 Sol (автовыбор по задаче)";
+            }
             return new Info(name, "OpenAI", "Подписка ChatGPT" + planLabel, vectors);
         }
         if (model.equals("openai/qwen3:4b-instruct-2507-q4_K_M")) {

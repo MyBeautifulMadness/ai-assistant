@@ -1,6 +1,7 @@
 package com.aiassistant.gateway;
 
 import com.aiassistant.budget.BudgetController;
+import com.aiassistant.budget.PlanRouting;
 import com.aiassistant.contracts.common.ContractException;
 import com.aiassistant.contracts.common.ErrorCode;
 import com.aiassistant.contracts.common.ErrorInfo;
@@ -34,6 +35,7 @@ import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -111,7 +113,7 @@ public class LiteLlmClient implements LlmClient {
                         .set("parameters", tool.getParameters());
             }
         }
-        Reply reply = post("/v1/chat/completions", body, context);
+        Reply reply = post("/v1/chat/completions", body, context, request.purpose());
         JsonNode response = reply.body();
         JsonNode choices = response.path("choices");
         if (!choices.isArray() || choices.size() != 1) {
@@ -190,7 +192,7 @@ public class LiteLlmClient implements LlmClient {
         ObjectNode body = json.createObjectNode().put("model", request.getModel()).put("encoding_format", "float");
         var inputs = body.putArray("input");
         request.getInputs().forEach(inputs::add);
-        Reply reply = post("/v1/embeddings", body, context);
+        Reply reply = post("/v1/embeddings", body, context, null);
         JsonNode response = reply.body();
         JsonNode data = response.path("data");
         if (!data.isArray() || data.size() != request.getInputs().size()) {
@@ -220,14 +222,23 @@ public class LiteLlmClient implements LlmClient {
 
     private record Reply(JsonNode body, TokenUsage usage) {}
 
-    private Reply post(String path, ObjectNode body, ExecutionContext context) {
+    private Reply post(String path, ObjectNode body, ExecutionContext context, ChatRequest.Purpose purpose) {
         boolean chat = path.equals("/v1/chat/completions");
         try (var operation = telemetry.start(chat ? "llm.chat" : "llm.embed", SpanKind.CLIENT, context)) {
             String alias = body.path("model").asText();
-            operation.field("model_alias", alias);
             operation.field("workload", context.workload().name());
-            try (var hold = budget.reserve(context, deployment(alias, context), chat,
-                    body.path("max_completion_tokens").asInt(), body.path("input").size())) {
+            if (purpose != null) operation.field("task_purpose", purpose.name());
+            try (var hold = reserve(alias, body, context, purpose)) {
+                if (hold.reason() != null) {
+                    if (hold.sol()) body.put("model", PlanRouting.SOL_ALIAS);
+                    var identity = json.createObjectNode().put("role", "system").put("content",
+                            "The actual model serving this call is " + (hold.sol() ? "GPT-6.2 Sol." : "GPT-6.3 Astra."));
+                    body.withArray("messages").insert(0, identity);
+                    operation.field("model_route", hold.model());
+                    operation.field("routing_reason", hold.reason());
+                    operation.field("estimated_cost_usd", hold.estimated().toPlainString());
+                }
+                operation.field("model_alias", body.path("model").asText());
                 operation.field("budget_max_usd", hold.maximum().toPlainString());
                 var payload = exchange(path, body, context, operation, hold);
                 // Charge even if the answer later fails tool/format validation or the task expires.
@@ -251,10 +262,26 @@ public class LiteLlmClient implements LlmClient {
         }
     }
 
-    private String deployment(String alias, ExecutionContext context) {
+    private BudgetController.Hold reserve(String alias, ObjectNode body, ExecutionContext context,
+            ChatRequest.Purpose purpose) {
         Duration remaining = remainingTime(context);
         Duration timeout = remaining.compareTo(Duration.ofSeconds(2)) < 0 ? remaining : Duration.ofSeconds(2);
-        return ModelInfoService.route(deployments(timeout), alias);
+        var routes = deployments(timeout);
+        String primary = ModelInfoService.route(routes, alias);
+        int output = body.path("max_completion_tokens").asInt();
+        if (purpose != null && primary.startsWith("chatgpt_plan/")) {
+            if (PlanRouting.supported(primary, ModelInfoService.route(routes, PlanRouting.SOL_ALIAS))) {
+                return budget.reservePlan(context, purpose, body.toString().getBytes(StandardCharsets.UTF_8).length, output);
+            }
+            // Legacy single-model deployments remain supported. An ambiguous secondary alias must never
+            // silently turn an intended Sol request into an expensive call to Astra.
+            for (var entry : routes) {
+                if (PlanRouting.SOL_ALIAS.equals(entry.path("model_name").asText())) {
+                    throw failure(ErrorCode.LLM_UNAVAILABLE, "Проверьте настройку маршрута Sol в LiteLLM.", false);
+                }
+            }
+        }
+        return budget.reserve(context, primary, purpose != null, output, body.path("input").size());
     }
 
     private JsonNode exchange(String path, ObjectNode body, ExecutionContext context, TaskTelemetry.Operation operation,

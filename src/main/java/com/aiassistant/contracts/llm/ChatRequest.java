@@ -7,6 +7,11 @@ import java.util.Objects;
 import com.aiassistant.contracts.tool.ToolDefinition;
 
 public final class ChatRequest {
+    public enum Purpose {
+        ARCHITECTURE, REVIEW, COMPLEX_LOGIC, DIAGNOSIS, ANALYSIS, DEVELOPMENT, EXTRACTION, GENERAL, COMPACTION
+    }
+
+    private final Purpose purpose;
     private final String model;
     private final List<Message> messages;
     private final List<ToolDefinition> tools;
@@ -17,6 +22,12 @@ public final class ChatRequest {
             @JsonProperty("messages") List<Message> messages,
             @JsonProperty("tools") List<ToolDefinition> tools,
             @JsonProperty("maxOutputTokens") int maxOutputTokens) {
+        this(model, messages, tools, maxOutputTokens, Purpose.GENERAL);
+    }
+
+    public ChatRequest(String model, List<Message> messages, List<ToolDefinition> tools, int maxOutputTokens,
+            Purpose purpose) {
+        this.purpose = Objects.requireNonNull(purpose, "purpose");
         this.model = Objects.requireNonNull(model, "model");
         this.messages = List.copyOf(Objects.requireNonNull(messages, "messages"));
         this.tools = List.copyOf(Objects.requireNonNull(tools, "tools"));
@@ -26,6 +37,10 @@ public final class ChatRequest {
 
     public String getModel() {
         return model;
+    }
+
+    public Purpose purpose() {
+        return purpose;
     }
 
     public List<Message> getMessages() {

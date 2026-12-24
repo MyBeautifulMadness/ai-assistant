@@ -73,23 +73,24 @@ public class DefaultAgent implements Agent {
         ExecutionContext execution = request.getContext();
         checkDeadline(execution);
         boolean background = execution.workload() == ExecutionContext.Workload.BACKGROUND;
+        var purpose = TaskClassifier.classify(request.getText());
         if (background && checkpoints == null) {
             throw failure(ErrorCode.INTERNAL_ERROR, "Background execution requires a checkpoint store");
         }
         var progress = background ? checkpoints.restore(execution) : TaskCheckpoints.Progress.NEW;
         if (progress.answer() != null) return new AgentResult(progress.answer(), progress.iterations());
         int nextIndex = tools(progress.pending(), progress.nextIndex(), execution);
-        if (background) checkpoints.beforeChat();
+        if (background) checkpoints.beforeChat(purpose);
         contextManager.begin(request);
         ContextRequest contextRequest = new ContextRequest(model, toolRegistry.definitions(execution),
                 windowTokens, reservedOutputTokens);
         for (int iteration = progress.iterations(); iteration < maxIterations; iteration++) {
             checkDeadline(execution);
-            if (background && iteration > progress.iterations()) checkpoints.beforeChat();
+            if (background && iteration > progress.iterations()) checkpoints.beforeChat(purpose);
             PreparedContext prepared = contextManager.prepare(contextRequest, execution);
             checkDeadline(execution);
             ChatRequest chat = new ChatRequest(model, prepared.getMessages(), contextRequest.getTools(),
-                    reservedOutputTokens);
+                    reservedOutputTokens, purpose);
             ChatResponse response = llm.chat(chat, execution);
             checkDeadline(execution);
             validateResponse(response);

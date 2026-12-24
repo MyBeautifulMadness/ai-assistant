@@ -137,6 +137,53 @@ class TaskChannelsIntegrationTest {
         }
     }
 
+    @Test
+    void routesBothModelsEndToEndAndDeliversOnlyOneStopNotice(@TempDir Path root) throws Exception {
+        prepareDatabase();
+        Files.createDirectories(root.resolve(owner.toString()).resolve(workspace.toString()));
+        try (var gateway = new DemoGateway(false, true);
+             var app = launch(new SpringApplicationBuilder(AssistantApplication.class), true, false,
+                     "--assistant.sandbox.workspace-root=" + root,
+                     "--assistant.llm.base-url=" + gateway.baseUrl(),
+                     "--assistant.llm.api-key=demo-virtual-key",
+                     "--assistant.llm.window-tokens=32768")) {
+            Api api = api(app);
+            var db = app.getBean(JdbcTemplate.class);
+            var client = mock(TelegramClient.class);
+            var bot = bot(app, client);
+            var info = api.request("model", null, null, true).body().path("text").asText();
+            assertThat(info).contains("GPT-6.3 Astra", "GPT-6.2 Sol").doesNotContain("never-expose-me");
+            bot.handleUpdate(42, message(TELEGRAM_USER, TELEGRAM_USER, "private", "/model"));
+            verify(client).send(TELEGRAM_USER, info);
+            assertThat(runCli(app, root, "/model\n/exit\n", "chat").replace("\r", "")).contains(info);
+            var simple = runDemoTask(api, db, gateway, "Напиши тесты системы морали",
+                    embedding(), answer("OK"));
+            var complex = runDemoTask(api, db, gateway, "Спроектируй архитектуру системы морали",
+                    embedding(), answer("OK"));
+            assertThat(simple.calls().getLast().body().path("model").asText()).isEqualTo("assistant-sol");
+            assertThat(simple.calls().getLast().body().at("/messages/0/content").asText()).contains("GPT-6.2 Sol");
+            assertThat(complex.calls().getLast().body().path("model").asText()).isEqualTo("assistant-chat");
+            assertThat(complex.calls().getLast().body().at("/messages/0/content").asText()).contains("GPT-6.3 Astra");
+            assertThat(db.queryForList("""
+                    SELECT routing_reason FROM llm_budget_calls
+                    WHERE operation='CHAT' AND state='SETTLED' AND estimated_usd > 0
+                    ORDER BY started_at
+                    """, String.class)).containsExactly("DEVELOPMENT", "ARCHITECTURE");
+            bot.deliverBudgetNotice();
+            verify(client, never()).send(eq(TELEGRAM_USER), contains("менее 3%"));
+            db.update("""
+                    INSERT INTO llm_budget_calls (id, budget_day, task_id, workload, model, operation,
+                        started_at, finished_at, state, maximum_usd, cost_usd)
+                    SELECT ?, budget_day, ?, 'BACKGROUND', 'chatgpt_plan/gpt-6.2-sol', 'CHAT',
+                        now(), now(), 'SETTLED', limit_usd * 0.84, limit_usd * 0.84 FROM llm_budget_days
+                    """, UUID.randomUUID(), UUID.randomUUID());
+            assertThat(api.request("budget", null, null, true).body().path("routingMode").asText()).isEqualTo("STOP");
+            bot.deliverBudgetNotice();
+            bot.deliverBudgetNotice();
+            verify(client, times(1)).send(eq(TELEGRAM_USER), contains("менее 3%"));
+        }
+    }
+
     private DemoTask runDemoTask(Api api, JdbcTemplate db, DemoGateway gateway, String text,
             GatewayReply... replies) throws Exception {
         gateway.replies.addAll(List.of(replies));
@@ -218,17 +265,24 @@ class TaskChannelsIntegrationTest {
         }
 
         DemoGateway(boolean local) throws java.io.IOException {
+            this(local, false);
+        }
+
+        DemoGateway(boolean local, boolean dual) throws java.io.IOException {
             server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
             server.createContext("/v1/model/info", exchange -> {
                 try (exchange) {
-                    byte[] data = """
-                        {"data":[{"model_name":"assistant-chat","litellm_params":{
-                          "model":"chatgpt_plan/gpt-6.3-astra","api_key":"never-expose-me"}},
-                          {"model_name":"assistant-embedding","litellm_params":{"model":"openai/text-embedding-3-small"}}]}
-                        """.replace("chatgpt_plan/gpt-6.3-astra", local ? "openai/qwen3:4b-instruct-2507-q4_K_M"
-                                : "chatgpt_plan/gpt-6.3-astra")
-                        .replace("openai/text-embedding-3-small", local ? "hosted_vllm/assistant-embedding-qwen3:4b-local"
-                                : "openai/text-embedding-3-small").getBytes(StandardCharsets.UTF_8);
+                    var config = json.createObjectNode();
+                    var routes = config.putArray("data");
+                    routes.addObject().put("model_name", "assistant-chat").putObject("litellm_params")
+                            .put("model", local ? "openai/qwen3:4b-instruct-2507-q4_K_M" : "chatgpt_plan/gpt-6.3-astra")
+                            .put("api_key", "never-expose-me");
+                    routes.addObject().put("model_name", "assistant-embedding").putObject("litellm_params")
+                            .put("model", local ? "hosted_vllm/assistant-embedding-qwen3:4b-local"
+                                    : "openai/text-embedding-3-small");
+                    if (dual) routes.addObject().put("model_name", "assistant-sol").putObject("litellm_params")
+                            .put("model", "chatgpt_plan/gpt-6.2-sol");
+                    byte[] data = json.writeValueAsBytes(config);
                     exchange.sendResponseHeaders(200, data.length);
                     exchange.getResponseBody().write(data);
                 }

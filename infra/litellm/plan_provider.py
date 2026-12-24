@@ -5,15 +5,19 @@ import json
 import httpx
 import litellm
 
-from plan_auth import API, ASTRA, SignInRequired, access_token
+from plan_auth import API, ASTRA, SOL, SignInRequired, access_token
 
 NAMESPACE = "assistant_tools"
 
 
-def request_body(messages, tools):
+def request_body(messages, tools, model=ASTRA):
+    if model not in (ASTRA, SOL):
+        fail(None, 400)
     items = []
     for msg in messages:
         role = msg["role"]
+        if msg.get("content") is not None and not isinstance(msg["content"], str):
+            fail(None, 400, model)
         if role == "tool":
             items.append(dict(type="function_call_output", call_id=msg["tool_call_id"],
                               output=msg["content"]))
@@ -24,13 +28,18 @@ def request_body(messages, tools):
             function = call["function"]
             items.append(dict(type="function_call", namespace=NAMESPACE, call_id=call["id"],
                               name=function["name"], arguments=function["arguments"]))
-    body = dict(model=ASTRA, store=False, stream=True, input=items)
+    body = dict(model=model, store=False, stream=True, input=items)
     if tools:
         functions = [dict(type="function", name=f["name"], description=f.get("description", ""),
                           parameters=f["parameters"], strict=False)
                      for f in (tool["function"] for tool in tools)]
         body["tools"] = [dict(type="namespace", name=NAMESPACE,
                               description="Local AI Assistant tools", tools=functions)]
+    # Keep the short-context budget envelope independent of prompt estimates.
+    # Bound the final text-only Responses payload, including tools and their schemas.
+    if len(items) > 512 or len(tools or []) > 128 or len(json.dumps(
+            body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) > 65536:
+        fail(None, 413, model)
     return body
 
 
@@ -67,26 +76,26 @@ def completion(response, limit):
                    total_tokens=usage["total_tokens"]))
 
 
-def fail(code, status):
+def fail(code, status, model=ASTRA):
     if code in ("subscription_sharing_usage_limit_exceeded", "subscription_sharing_usage_unavailable"):
         raise litellm.RateLimitError(message="ChatGPT plan allowance unavailable. Check ChatGPT Settings > Usage.",
-                                     model=ASTRA, llm_provider="chatgpt_plan")
+                                     model=model, llm_provider="chatgpt_plan")
     if status in (401, 403):
-        raise litellm.AuthenticationError(message="Sign in to ChatGPT again.", model=ASTRA, llm_provider="chatgpt_plan")
+        raise litellm.AuthenticationError(message="Sign in to ChatGPT again.", model=model, llm_provider="chatgpt_plan")
     if status == 429:
-        raise litellm.RateLimitError(message="ChatGPT rate limit.", model=ASTRA, llm_provider="chatgpt_plan")
+        raise litellm.RateLimitError(message="ChatGPT rate limit.", model=model, llm_provider="chatgpt_plan")
     raise litellm.APIError(status_code=status, message="ChatGPT plan request failed.",
-                           model=ASTRA, llm_provider="chatgpt_plan")
+                           model=model, llm_provider="chatgpt_plan")
 
 
-async def consume(response, limit):
+async def consume(response, limit, model=ASTRA):
     if response.status_code != 200:
         raw = await response.aread()
         try:
             code = json.loads(raw)["error"]["code"]
         except (ValueError, KeyError, TypeError):
             code = None
-        fail(code, response.status_code)
+        fail(code, response.status_code, model)
     async for line in response.aiter_lines():
         if not line.startswith("data:"):
             continue
@@ -95,29 +104,32 @@ async def consume(response, limit):
             break
         event = json.loads(payload)
         if event["type"] == "response.completed":
+            actual = event["response"]["model"]
+            if actual != model and not actual.startswith(model + "-"):
+                fail(None, 502, model)
             return completion(event["response"], limit)
         if event["type"] in ("response.failed", "response.incomplete", "error"):
             error = event.get("response", event).get("error") or event
-            fail(error.get("code"), 502)
-    fail(None, 502)
+            fail(error.get("code"), 502, model)
+    fail(None, 502, model)
 
 
 class PlanProvider(litellm.CustomLLM):
     async def acompletion(self, model, messages, optional_params, **kwargs):
-        if model != ASTRA or optional_params.get("stream"):
+        if model not in (ASTRA, SOL) or optional_params.get("stream"):
             fail(None, 400)
-        body = request_body(messages, optional_params.get("tools"))
+        body = request_body(messages, optional_params.get("tools"), model)
         limit = optional_params.get("max_completion_tokens", optional_params.get("max_tokens"))
         try:
             token = await asyncio.to_thread(access_token)
             async with httpx.AsyncClient(timeout=120) as client:
                 async with client.stream("POST", API + "/responses", json=body,
                                          headers={"Authorization": "Bearer " + token}) as response:
-                    return await consume(response, limit)
+                    return await consume(response, limit, model)
         except SignInRequired:
-            fail(None, 401)
+            fail(None, 401, model)
         except (httpx.HTTPError, KeyError, TypeError, ValueError):
-            fail(None, 502)
+            fail(None, 502, model)
 
 
 provider = PlanProvider()

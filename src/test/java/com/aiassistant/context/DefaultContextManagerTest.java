@@ -45,6 +45,7 @@ class DefaultContextManagerTest {
         var prompt = ArgumentCaptor.forClass(ChatRequest.class);
         verify(llm).chat(prompt.capture(), eq(ctx));
         assertThat(prompt.getValue().getTools()).isEmpty();
+        assertThat(prompt.getValue().purpose()).isEqualTo(ChatRequest.Purpose.COMPACTION);
         assertThat(prompt.getValue().getMessages().getLast().getContent()).contains("toolCallId", "данные", "read");
         verify(history).saveSummary(argThat(s -> s.getThroughSequence() == 2 && s.getText().equals("short")), eq(ctx));
     }

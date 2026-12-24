@@ -7,6 +7,7 @@ import com.aiassistant.contracts.common.ErrorCode;
 import com.aiassistant.contracts.common.ErrorInfo;
 import com.aiassistant.contracts.common.ExecutionContext;
 import com.aiassistant.contracts.llm.TokenUsage;
+import com.aiassistant.contracts.llm.ChatRequest.Purpose;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -64,6 +65,28 @@ public class BudgetController {
         return status(LocalDate.ofInstant(now, clock.getZone()), now, limits);
     }
 
+    public boolean backgroundStopped() {
+        return status(LocalDate.now(clock), clock.instant(), null).getRoutingMode() == PlanRouting.Mode.STOP;
+    }
+
+    public LocalDate claimStopNotice() {
+        Instant now = clock.instant();
+        LocalDate day = LocalDate.ofInstant(now, clock.getZone());
+        var state = status(day, now, null);
+        // Do not announce a temporary dip caused by reserving the entire possible answer.
+        if (state.heldUsd().signum() > 0 || state.getRoutingMode() != PlanRouting.Mode.STOP) return null;
+        return db.update("""
+                UPDATE llm_budget_days SET stop_notice_after = ?
+                WHERE budget_day = ? AND stop_notice_sent_at IS NULL
+                AND (stop_notice_after IS NULL OR stop_notice_after <= ?)
+                """, Timestamp.from(now.plusSeconds(60)), day, Timestamp.from(now)) == 1 ? day : null;
+    }
+
+    public void stopNoticeSent(LocalDate day) {
+        db.update("UPDATE llm_budget_days SET stop_notice_sent_at = ? WHERE budget_day = ?",
+                Timestamp.from(clock.instant()), day);
+    }
+
     private BudgetStatus status(LocalDate day, Instant now, SubscriptionLimits limits) {
         var owner = activity.status(now);
         Timestamp since = owner.extraSince() == null ? null : Timestamp.from(owner.extraSince());
@@ -96,12 +119,26 @@ public class BudgetController {
     public Hold reserve(ExecutionContext context, String model, boolean chat, int outputLimit, int inputs) {
         if (chat ? outputLimit < 1 : inputs < 1) throw new IllegalArgumentException("Invalid request size");
         ModelTariff tariff = ModelTariff.resolve(model, chat);
-        BigDecimal maximum = tariff.maximum(outputLimit, inputs);
+        return reserve(context, tariff, tariff.maximum(outputLimit, inputs), null, null);
+    }
+
+    public Hold reservePlan(ExecutionContext context, Purpose purpose, int requestBytes, int outputLimit) {
+        if (requestBytes <= 0 || requestBytes > 65536 || outputLimit <= 0) {
+            throw new ContractException(new ErrorInfo(ErrorCode.CONTEXT_OVERFLOW,
+                    "Запрос превышает лимит текстового маршрута подписки.", false));
+        }
+        // Forecast only. The ledger uses the upper bound, never this byte-based approximation.
+        var estimate = new TokenUsage(Math.ceilDiv(requestBytes, 3), Math.min(128_000, outputLimit));
+        return reserve(context, PlanRouting.tariff(purpose, null), null, purpose, estimate);
+    }
+
+    private Hold reserve(ExecutionContext context, ModelTariff tariff, BigDecimal maximum, Purpose purpose,
+            TokenUsage estimate) {
         boolean background = context.workload() == BACKGROUND;
         // Never run the Codex RPC inside the ledger lock or on the owner's generation path.
-        SubscriptionLimits limits = background && tariff == ModelTariff.ASTRA ? monitor.current() : null;
+        SubscriptionLimits limits = background && tariff.subscription() ? monitor.current() : null;
         while (true) {
-            Hold hold = attempt(context, model, chat, tariff, maximum, limits);
+            Hold hold = attempt(context, tariff, maximum, limits, purpose, estimate);
             if (hold != null) return hold;
             // Only a queued/running owner can wait for a live background hold. Do not retain
             // the ledger lock while the other worker needs to settle its actual bill.
@@ -114,16 +151,22 @@ public class BudgetController {
         }
     }
 
-    private Hold attempt(ExecutionContext context, String model, boolean chat, ModelTariff tariff,
-            BigDecimal maximum, SubscriptionLimits limits) {
+    private Hold attempt(ExecutionContext context, ModelTariff requested, BigDecimal legacyMaximum,
+            SubscriptionLimits limits, Purpose purpose, TokenUsage estimate) {
         boolean background = context.workload() == BACKGROUND;
         return transaction.execute(tx -> {
             LocalDate day = LocalDate.now(clock);
-            db.update("INSERT INTO llm_budget_days VALUES (?, ?) ON CONFLICT DO NOTHING", day, configuredLimit);
+            db.update("INSERT INTO llm_budget_days (budget_day, limit_usd) VALUES (?, ?) ON CONFLICT DO NOTHING", day, configuredLimit);
             // Read the totals in a separate statement AFTER taking the lock to see concurrent commits.
             db.queryForObject("SELECT budget_day FROM llm_budget_days WHERE budget_day = ? FOR UPDATE",
                     LocalDate.class, day);
             BudgetStatus budget = status(day, clock.instant(), limits);
+            BudgetStatus backgroundBudget = background ? budget : null;
+            // Choose AND reserve under the same row lock. Preflight checks can already be stale.
+            ModelTariff tariff = purpose == null ? requested : PlanRouting.tariff(purpose, backgroundBudget);
+            BigDecimal maximum = purpose == null ? legacyMaximum : tariff.shortRequestReserve();
+            String reason = purpose == null ? null : PlanRouting.reason(purpose, backgroundBudget, tariff);
+            BigDecimal estimated = estimate == null ? null : tariff.cost(estimate);
             Instant now = clock.instant();
             if (!now.isBefore(context.getDeadline())) {
                 throw new ContractException(new ErrorInfo(ErrorCode.DEADLINE_EXCEEDED, "Task deadline exceeded", false));
@@ -141,6 +184,11 @@ public class BudgetController {
             }
             BigDecimal available = background ? budget.backgroundAvailableUsd() : budget.availableUsd();
             if (budget.blocked()) throw tariffExceeded();
+            if (background && (budget.getRoutingMode() == PlanRouting.Mode.STOP
+                    || tariff == ModelTariff.ASTRA && budget.getRoutingMode() == PlanRouting.Mode.SOL_ONLY)) {
+                throw new ContractException(new ErrorInfo(ErrorCode.BUDGET_EXCEEDED,
+                        "Фоновый вызов отложен по остатку квоты. Проверьте /budget.", true));
+            }
             if (maximum.compareTo(available) > 0) {
                 if (!background && budget.ownerBusy()
                         && maximum.compareTo(available.add(budget.pendingBackgroundUsd())) <= 0) {
@@ -154,18 +202,20 @@ public class BudgetController {
                 throw new ContractException(new ErrorInfo(ErrorCode.RATE_LIMITED,
                         "Следующий фоновый вызов доступен с " + budget.nextBackgroundAt(), true));
             }
-            if (limits != null && !budget.subscription().ready()) {
+            if (background && tariff.subscription() && (limits == null || !budget.subscription().ready())) {
                 throw new ContractException(new ErrorInfo(ErrorCode.RATE_LIMITED,
-                        "Фон Astra · " + budget.subscription().explanation(clock.getZone()), true));
+                        "Фон · " + (limits == null ? "нет данных о подписке" :
+                                budget.subscription().explanation(clock.getZone())), true));
             }
             UUID id = UUID.randomUUID();
             db.update("""
                     INSERT INTO llm_budget_calls
-                        (id, budget_day, task_id, workload, model, operation, started_at, state, maximum_usd, task_deadline)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, 'HELD', ?, ?)
-                    """, id, day, context.getTaskId(), context.workload().name(), model, chat ? "CHAT" : "EMBED",
-                    Timestamp.from(now), maximum, Timestamp.from(context.getDeadline()));
-            return new Hold(id, tariff, maximum);
+                        (id, budget_day, task_id, workload, model, operation, started_at, state, maximum_usd, task_deadline,
+                         routing_reason, estimated_usd)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, 'HELD', ?, ?, ?, ?)
+                    """, id, day, context.getTaskId(), context.workload().name(), tariff.route(), tariff.operation(),
+                    Timestamp.from(now), maximum, Timestamp.from(context.getDeadline()), reason, estimated);
+            return new Hold(id, tariff, maximum, reason, estimated);
         });
     }
 
@@ -178,13 +228,22 @@ public class BudgetController {
         private final UUID id;
         private final ModelTariff tariff;
         private final BigDecimal maximum;
+        private final String reason;
+        private final BigDecimal estimated;
         private boolean finished;
 
-        private Hold(UUID id, ModelTariff tariff, BigDecimal maximum) {
+        private Hold(UUID id, ModelTariff tariff, BigDecimal maximum, String reason, BigDecimal estimated) {
             this.id = id;
             this.tariff = tariff;
             this.maximum = maximum;
+            this.reason = reason;
+            this.estimated = estimated;
         }
+
+        public String model() { return tariff.route(); }
+        public boolean sol() { return tariff == ModelTariff.SOL; }
+        public String reason() { return reason; }
+        public BigDecimal estimated() { return estimated; }
 
         public BigDecimal maximum() {
             return maximum;

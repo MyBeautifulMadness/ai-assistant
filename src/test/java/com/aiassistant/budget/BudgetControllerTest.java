@@ -6,6 +6,7 @@ import com.aiassistant.contracts.common.ContractException;
 import com.aiassistant.contracts.common.ErrorCode;
 import com.aiassistant.contracts.common.ExecutionContext;
 import com.aiassistant.contracts.llm.ChatRequest;
+import com.aiassistant.contracts.llm.ChatRequest.Purpose;
 import com.aiassistant.contracts.llm.Message;
 import com.aiassistant.contracts.llm.Role;
 import com.aiassistant.contracts.llm.TokenUsage;
@@ -46,6 +47,7 @@ import static org.mockito.Mockito.*;
 @EnabledIfEnvironmentVariable(named = "BUDGET_TEST_DB_URL", matches = "jdbc:postgresql:.+")
 class BudgetControllerTest {
     private static final String ASTRA = "chatgpt_plan/gpt-6.3-astra";
+    private static final String SOL = "chatgpt_plan/gpt-6.2-sol";
     private static final String MINI = "openai/gpt-4o-mini";
     private static final Instant START = Instant.parse("2026-12-22T17:00:00Z");
     private final String schema = "budget_" + UUID.randomUUID().toString().replace("-", "");
@@ -155,6 +157,159 @@ class BudgetControllerTest {
                         new SubscriptionLimits.Window(100 - weeklyLeft, reset), false), null));
     }
 
+    private BudgetController withSpend(Instant now, String daily, String spent) {
+        var controller = at(now, daily);
+        snapshot(now, now.plusSeconds(66 * 3600), 55);
+        var day = controller.status().day();
+        db.update("INSERT INTO llm_budget_days(budget_day,limit_usd) VALUES (?,?)", day, new BigDecimal(daily));
+        db.update("""
+                INSERT INTO llm_budget_calls(id, budget_day, task_id, workload, model, operation, started_at,
+                    finished_at, state, maximum_usd, cost_usd)
+                VALUES (?, ?, ?, 'BACKGROUND', ?, 'CHAT', ?, ?, 'SETTLED', ?, ?)
+                """, UUID.randomUUID(), day, UUID.randomUUID(), MINI, Timestamp.from(START),
+                Timestamp.from(START.plusSeconds(10)), new BigDecimal(spent), new BigDecimal(spent));
+        return controller;
+    }
+
+    @Test
+    @EnabledIfEnvironmentVariable(named = "RUN_PLAN_ROUTING_SMOKE", matches = "true")
+    void liveSubscriptionRoutesTwoSyntheticRequestsWithoutMemoryOrTools() {
+        String key = System.getenv("LITELLM_API_KEY");
+        assertThat(key != null && !key.isBlank()).as("LITELLM_API_KEY must be configured").isTrue();
+        var client = new LiteLlmClient(new ObjectMapper(), "http://127.0.0.1:4000", key, 1536,
+                TaskTelemetry.local(), at(START.plusSeconds(44_000), "35"));
+        var info = new com.aiassistant.gateway.ModelInfoService(client, "assistant-chat",
+                "assistant-embedding-local", "").current();
+        assertThat(info.model()).contains("GPT-6.3 Astra", "GPT-6.2 Sol");
+        for (var purpose : List.of(Purpose.DEVELOPMENT, Purpose.ARCHITECTURE)) {
+            var execution = new ExecutionContext(owner.getOwnerId(), owner.getConversationId(), UUID.randomUUID(),
+                    owner.getTraceId(), owner.getWorkspaceId(), ".", Instant.now().plusSeconds(90));
+            var prompt = new Message(Role.USER, "Reply with only ROUTE_OK.", List.of(), null);
+            var answer = client.chat(new ChatRequest("assistant-chat", List.of(prompt), List.of(), 1024, purpose),
+                    execution);
+            assertThat(answer.getMessage().getContent()).contains("ROUTE_OK");
+            assertThat(db.queryForObject("""
+                    SELECT model FROM llm_budget_calls WHERE task_id = ? AND state = 'SETTLED'
+                        AND cost_usd > 0 AND cost_usd <= maximum_usd AND routing_reason = ?
+                    """, String.class, execution.getTaskId(), purpose.name()))
+                    .isEqualTo(purpose == Purpose.DEVELOPMENT ? SOL : ASTRA);
+        }
+    }
+
+    @Test
+    void routesAtEightPercentWithRealLedgerAndSharesThePlanAcrossModels() throws Exception {
+        Instant now = START.plusSeconds(85_000);
+        var controller = withSpend(now, "35", "27.37");
+        var background = owner.asBackground();
+        var status = controller.status();
+        assertThat(status.getBackgroundPercent()).isEqualByComparingTo("8");
+        assertThat(status.allowsPlan(Purpose.DEVELOPMENT)).isTrue();
+        assertThat(status.allowsPlan(Purpose.ARCHITECTURE)).isFalse();
+        assertThatThrownBy(() -> controller.reservePlan(background, Purpose.REVIEW, 420, 100))
+                .isInstanceOf(ContractException.class);
+        var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        var received = new ArrayList<String>();
+        server.createContext("/", exchange -> {
+            try (exchange) {
+                boolean get = exchange.getRequestMethod().equals("GET");
+                if (!get) received.add(new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
+                String json = get ? """
+                        {"data":[{"model_name":"chat","litellm_params":{"model":"chatgpt_plan/gpt-6.3-astra"}},
+                                 {"model_name":"assistant-sol","litellm_params":{"model":"chatgpt_plan/gpt-6.2-sol"}}]}
+                        """ : """
+                        {"model":"gpt-6.2-sol","choices":[{"finish_reason":"stop",
+                            "message":{"role":"assistant","content":"ok"}}],
+                            "usage":{"prompt_tokens":100,"completion_tokens":10}}
+                        """;
+                byte[] bytes = json.getBytes(StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(200, bytes.length);
+                exchange.getResponseBody().write(bytes);
+            }
+        });
+        server.start();
+        try {
+            var gateway = new LiteLlmClient(new ObjectMapper(), "http://127.0.0.1:" + server.getAddress().getPort(),
+                    "", 1536, TaskTelemetry.local(), controller);
+            var request = new ChatRequest("chat", List.of(new Message(Role.USER, "compare", List.of(), null)),
+                    List.of(), 100, Purpose.ANALYSIS);
+            gateway.chat(request, background);
+            assertThat(received).singleElement().asString().contains("assistant-sol", "GPT-6.2 Sol");
+            var audit = db.queryForMap("SELECT * FROM llm_budget_calls WHERE model=?", SOL);
+            assertThat(audit.get("routing_reason")).isEqualTo("ANALYSIS_BELOW_10_PERCENT");
+            assertThat((BigDecimal) audit.get("estimated_usd")).isPositive();
+            assertThat((BigDecimal) audit.get("cost_usd")).isEqualByComparingTo("0.0003");
+            assertThat((BigDecimal) audit.get("maximum_usd")).isEqualByComparingTo("1.96");
+            assertThat(controller.status().subscription().state()).isEqualTo(SubscriptionPace.State.NEED_SAMPLE);
+            assertThatThrownBy(() -> gateway.chat(request, background)).isInstanceOf(ContractException.class);
+            assertThat(received).hasSize(1);
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void lowQuotaDefersRequiredAstraAndStopsAllBackgroundButNeverOwner() {
+        Instant now = START.plusSeconds(85_000);
+        var controller = withSpend(now, "1000", "765");
+        var background = owner.asBackground();
+        assertThat(controller.status().getRoutingMode()).isEqualTo(PlanRouting.Mode.NORMAL);
+        var astra = controller.reservePlan(background, Purpose.ANALYSIS, 300, 400);
+        assertThat(astra.model()).isEqualTo(ASTRA);
+        astra.rejected();
+        db.update("UPDATE llm_budget_calls SET maximum_usd=766,cost_usd=766 WHERE model=?", MINI);
+        assertThatThrownBy(() -> controller.reservePlan(background, Purpose.ARCHITECTURE, 300, 400))
+                .isInstanceOf(ContractException.class);
+        assertThat(controller.status().getRoutingMode()).isEqualTo(PlanRouting.Mode.SOL_ONLY);
+        db.update("UPDATE llm_budget_calls SET maximum_usd=825,cost_usd=825 WHERE model=?", MINI);
+        assertThat(controller.backgroundStopped()).isTrue();
+        assertThatThrownBy(() -> controller.reservePlan(background, Purpose.GENERAL, 300, 400))
+                .isInstanceOf(ContractException.class);
+        assertThatThrownBy(() -> controller.reserve(background, ModelTariff.LOCAL_EMBEDDING.route(), false, 0, 1))
+                .isInstanceOf(ContractException.class);
+        var day = controller.claimStopNotice();
+        assertThat(day).isEqualTo(controller.status().day());
+        assertThat(controller.claimStopNotice()).isNull();
+        controller.stopNoticeSent(day);
+        assertThat(at(now.plusSeconds(90), "1000").claimStopNotice()).isNull();
+        var personal = controller.reservePlan(owner, Purpose.REVIEW, 300, 400);
+        assertThat(personal.model()).isEqualTo(ASTRA);
+        personal.rejected();
+        var compaction = controller.reservePlan(owner, Purpose.COMPACTION, 300, 400);
+        assertThat(compaction.sol()).isTrue();
+        compaction.rejected();
+    }
+
+    @Test
+    void aTemporaryHoldCannotTriggerAStopMessageAndUnderfundedSolDoesNotStart() {
+        Instant now = START.plusSeconds(85_000);
+        var controller = withSpend(now, "35", "27.37");
+        var background = owner.asBackground();
+        var pending = controller.reservePlan(background, Purpose.DEVELOPMENT, 400, 1024);
+        assertThat(controller.backgroundStopped()).isTrue();
+        assertThat(controller.claimStopNotice()).isNull();
+        pending.rejected();
+        assertThat(controller.status().getRoutingMode()).isEqualTo(PlanRouting.Mode.SOL_ONLY);
+        // $1.75 is above 3% of $29.75 but below the $1.96 reservation.
+        db.update("UPDATE llm_budget_calls SET maximum_usd=28,cost_usd=28 WHERE model=?", MINI);
+        assertThatThrownBy(() -> controller.reservePlan(background, Purpose.DEVELOPMENT, 400, 1024))
+                .isInstanceOfSatisfying(ContractException.class, e ->
+                        assertThat(e.getError().getCode()).isEqualTo(ErrorCode.BUDGET_EXCEEDED));
+        assertThat(controller.claimStopNotice()).isNull();
+    }
+
+    @Test
+    void subscriptionReserveAppliesToSolTooAndDoesNotAffectTheOwner() {
+        Instant now = START.plusSeconds(44_000);
+        snapshot(now, now.plusSeconds(66 * 3600), 15);
+        var controller = at(now, "35");
+        assertThatThrownBy(() -> controller.reservePlan(owner.asBackground(), Purpose.DEVELOPMENT, 300, 10))
+                .isInstanceOfSatisfying(ContractException.class,
+                        ex -> assertThat(ex.getError().getCode()).isEqualTo(ErrorCode.RATE_LIMITED));
+        assertThatThrownBy(() -> controller.reservePlan(owner, Purpose.DEVELOPMENT, 65537, 10))
+                .isInstanceOf(ContractException.class);
+        controller.reservePlan(owner, Purpose.DEVELOPMENT, 300, 10).rejected();
+    }
+
     @Test
     void protectsOwnerDuringMonitorFailureAndLowQuotaWithoutBlockingOtherRoutes() {
         Instant now = START.plusSeconds(43200);
@@ -259,10 +414,11 @@ class BudgetControllerTest {
             var requests = new ArrayList<Future<Boolean>>();
             for (int i = 0; i < 6; i++) {
                 var instance = at(now, "1000");
+                var purpose = i % 2 == 0 ? Purpose.ARCHITECTURE : Purpose.DEVELOPMENT;
                 requests.add(pool.submit(() -> {
                     start.await();
                     try {
-                        instance.reserve(owner.asBackground(), ASTRA, true, 1024, 0).settle(new TokenUsage(100, 10));
+                        instance.reservePlan(owner.asBackground(), purpose, 512, 1024).settle(new TokenUsage(100, 10));
                         return true;
                     } catch (ContractException denied) {
                         assertThat(denied.getError().getCode()).isEqualTo(ErrorCode.RATE_LIMITED);

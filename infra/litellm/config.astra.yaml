@@ -5,6 +5,11 @@ model_list:
       # Subscription usage is limited by ChatGPT, not billed to an API key.
       input_cost_per_token: 0.0
       output_cost_per_token: 0.0
+  - model_name: assistant-sol
+    litellm_params:
+      model: chatgpt_plan/gpt-6.2-sol
+      input_cost_per_token: 0.0
+      output_cost_per_token: 0.0
   - model_name: assistant-embedding-local
     litellm_params:
       model: hosted_vllm/assistant-embedding-qwen3:4b-local

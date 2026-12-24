@@ -17,8 +17,8 @@ def event(kind, **fields):
     return "data: " + json.dumps(dict(type=kind, **fields)) + "\n\n"
 
 
-def completed(output):
-    return event("response.completed", response=dict(model=auth.ASTRA, output=output,
+def completed(output, model=auth.ASTRA):
+    return event("response.completed", response=dict(model=model, output=output,
                  usage=dict(input_tokens=42, output_tokens=7, total_tokens=49)))
 
 
@@ -33,6 +33,11 @@ class GatewayTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(details["cache_write_tokens"], 12)
 
     async def test_native_tool_loop_through_litellm(self):
+        for model in (auth.ASTRA, auth.SOL):
+            with self.subTest(model=model):
+                await self.tool_loop(model)
+
+    async def tool_loop(self, model):
         requests = []
 
         def upstream(request):
@@ -44,13 +49,14 @@ class GatewayTest(unittest.IsolatedAsyncioTestCase):
                                name="lookup_demo", call_id="call_7", arguments='{"id":7}')]
             else:
                 output = [dict(type="message", content=[dict(type="output_text", text="OK-427")])]
-            return httpx.Response(200, text=completed(output))
+            self.assertEqual(requests[-1]["model"], model)
+            return httpx.Response(200, text=completed(output, model))
 
         client = httpx.AsyncClient(transport=httpx.MockTransport(upstream))
         litellm.custom_provider_map = [{"provider": "chatgpt_plan", "custom_handler": bridge.provider}]
         litellm.utils.custom_llm_setup()
         messages = [dict(role="system", content="Use lookup."), dict(role="user", content="Test")]
-        params = dict(model="chatgpt_plan/" + auth.ASTRA, stream=False, n=1, max_completion_tokens=1024,
+        params = dict(model="chatgpt_plan/" + model, stream=False, n=1, max_completion_tokens=1024,
                       tools=[dict(type="function", function=dict(name="lookup_demo", description="Test",
                                   parameters={"type": "object", "properties": {"id": {"type": "integer"}}}))])
         with patch.object(bridge, "access_token", return_value="fake-test-token"), \
@@ -73,6 +79,16 @@ class GatewayTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(requests[1]["input"][-2]["call_id"], "call_7")
         self.assertEqual(requests[1]["input"][-1]["type"], "function_call_output")
         self.assertEqual(result.choices[0].message.content, "OK-427")
+
+    async def test_bounded_text_route_rejects_bad_inputs_before_login(self):
+        with patch.object(bridge, "access_token") as token:
+            for model, content in ((auth.SOL, "я" * 32768), (auth.ASTRA, [{"type": "input_image"}]),
+                                   ("unlisted", "hi")):
+                with self.assertRaises(litellm.APIError):
+                    await bridge.provider.acompletion(model, [dict(role="user", content=content)], {})
+            token.assert_not_called()
+        with self.assertRaises(litellm.APIError):
+            await bridge.consume(httpx.Response(200, text=completed([])), 100, auth.SOL)
 
     async def test_partial_or_failed_stream_never_executes_tools(self):
         partial = event("response.output_text.delta", delta="partial")

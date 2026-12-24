@@ -20,6 +20,7 @@ ISSUER = "https://auth.openai.com"
 API = "https://api.openai.com/v1"
 REDIRECT = "http://127.0.0.1:17455/auth/callback"
 ASTRA = "gpt-6.3-astra"
+SOL = "gpt-6.2-sol"
 PERMISSION = "chatgpt.tokens.use.direct"
 DIRECTORY = Path("/session")
 PROFILE = DIRECTORY / "profile.json"
@@ -176,8 +177,9 @@ def main(action):
     result.raise_for_status()
     models = [m["slug"] for m in result.json()["models"] if m["visibility"] == "list"]
     print("ChatGPT plan enabled. Models:", ", ".join(models))
-    if ASTRA not in models:
-        raise SystemExit("Astra 6.3 is not listed for this account.")
+    for model in (ASTRA, SOL):
+        if model not in models:
+            raise SystemExit(f"{model} is not listed for this account.")
 
 
 if __name__ == "__main__":

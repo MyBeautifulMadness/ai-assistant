@@ -124,12 +124,13 @@ class SubscriptionPacer {
     // last start, including calls across midnight, and the same two surrounding observations.
     private History history(Instant now, Instant observedAt) {
         String route = ModelTariff.ASTRA.route();
+        String sol = ModelTariff.SOL.route();
         return db.queryForObject("""
                 SELECT EXISTS (SELECT 1 FROM codex_limit_samples WHERE observed_at > ?) AS newer,
-                       EXISTS (SELECT 1 FROM llm_budget_calls WHERE model = ? AND state = 'HELD'
+                       EXISTS (SELECT 1 FROM llm_budget_calls WHERE model IN (?, ?) AND state = 'HELD'
                                AND task_deadline > ?) AS in_flight,
                        (SELECT max(finished_at) FROM llm_budget_calls
-                        WHERE model = ? AND state IN ('SETTLED','UNKNOWN')) AS finished,
+                        WHERE model IN (?, ?) AND state IN ('SETTLED','UNKNOWN')) AS finished,
                        b.started_at,
                        pre.five_hour_used AS pre_short, pre.five_hour_reset AS pre_short_reset,
                        pre.weekly_used AS pre_week, pre.weekly_reset AS pre_week_reset,
@@ -138,7 +139,7 @@ class SubscriptionPacer {
                 FROM (VALUES (1)) AS seed(n)
                 LEFT JOIN LATERAL (
                     SELECT started_at, finished_at, state FROM llm_budget_calls
-                    WHERE model = ? AND workload = 'BACKGROUND' AND started_at >= ?
+                    WHERE model IN (?, ?) AND workload = 'BACKGROUND' AND started_at >= ?
                     ORDER BY started_at DESC LIMIT 1
                 ) b ON true
                 LEFT JOIN LATERAL (
@@ -152,7 +153,8 @@ class SubscriptionPacer {
                 ) post ON true
                 """, (rs, row) -> rs.getBoolean("newer") ? null : new History(rs.getBoolean("in_flight"), instant(rs, "finished"),
                         instant(rs, "started_at"), change(rs, "short"), change(rs, "week")),
-                Timestamp.from(observedAt), route, Timestamp.from(now), route, route, Timestamp.from(now.minusSeconds(WEEK)));
+                Timestamp.from(observedAt), route, sol, Timestamp.from(now), route, sol, route, sol,
+                Timestamp.from(now.minusSeconds(WEEK)));
     }
 
     private static Change change(ResultSet rs, String name) throws SQLException {

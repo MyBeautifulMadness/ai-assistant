@@ -107,6 +107,7 @@ class TelegramBot {
             long retry;
             try {
                 deliverResults();
+                deliverBudgetNotice();
                 if (Duration.between(lastUpdate, Instant.now()).toDays() >= 6) {
                     offset = null;
                 }
@@ -172,6 +173,18 @@ class TelegramBot {
             client.send(chatId, reply);
         } catch (TelegramClient.Failure e) {
             LOG.warn("Telegram acknowledgement could not be sent");
+        }
+    }
+
+    void deliverBudgetNotice() throws InterruptedException {
+        var day = budget.claimStopNotice();
+        if (day == null) return;
+        try {
+            client.send(destination, "Фоновая работа приостановлена. Осталось менее 3% фоновой квоты за "
+                    + day + ". Ваши поручения сохраняют приоритет. Подробнее — /budget.");
+            budget.stopNoticeSent(day);
+        } catch (TelegramClient.Failure failure) {
+            LOG.warn("Telegram budget notice delivery failed, will retry after lease expiry");
         }
     }
 

@@ -29,6 +29,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class LiteLlmClientTest {
     private final ObjectMapper json = new ObjectMapper();
@@ -210,6 +211,20 @@ class LiteLlmClientTest {
             () -> client.embed(request, context(Instant.now().plusSeconds(5))));
         assertEquals(ErrorCode.BUDGET_EXCEEDED, error.getError().getCode());
         assertFalse(error.getError().isRetryable());
+    }
+
+    @Test
+    void refusesToRouteToAnUnexpectedSolDeployment() {
+        reply("/v1/model/info", 200, """
+            {"data":[
+              {"model_name":"assistant-chat","litellm_params":{"model":"chatgpt_plan/gpt-6.3-astra"}},
+              {"model_name":"assistant-sol","litellm_params":{"model":"openai/gpt-4o-mini"}}
+            ]}
+            """);
+        var error = assertThrows(ContractException.class,
+                () -> client.chat(textRequest(), context(Instant.now().plusSeconds(5))));
+        assertEquals(ErrorCode.LLM_UNAVAILABLE, error.getError().getCode());
+        assertTrue(error.getMessage().contains("Sol"));
     }
 
     @Test

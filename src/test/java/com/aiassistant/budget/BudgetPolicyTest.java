@@ -14,6 +14,30 @@ import static org.assertj.core.api.Assertions.*;
 
 class BudgetPolicyTest {
     @Test
+    void solPricesIncludeLongPromptsAndFullOutputEvenWithSmallLocalLimit() {
+        assertThat(SOL.maximum(1, 0)).isEqualByComparingTo("6.53");
+        assertThat(SOL.cost(new TokenUsage(100, 10, 50, 20))).isEqualByComparingTo("0.000215");
+        assertThat(SOL.cost(new TokenUsage(272_001, 1))).isEqualByComparingTo("1.088019");
+        assertThat(SOL.cost(new TokenUsage(272_000, 128_000, 0, 272_000)))
+                .isEqualByComparingTo(SOL.shortRequestReserve()).isEqualByComparingTo("1.96");
+        assertThat(ASTRA.shortRequestReserve()).isEqualByComparingTo("7.84");
+    }
+
+    @Test
+    void comparesUnroundedSharesOfEffectiveBackgroundQuota() {
+        assertThat(PlanRouting.mode(ZERO, ZERO)).isEqualTo(PlanRouting.Mode.STOP);
+        assertThat(mode("10")).isEqualTo(PlanRouting.Mode.NORMAL);
+        assertThat(mode("9.9999")).isEqualTo(PlanRouting.Mode.SOL_ONLY);
+        assertThat(mode("3")).isEqualTo(PlanRouting.Mode.SOL_ONLY);
+        assertThat(mode("2.9999")).isEqualTo(PlanRouting.Mode.STOP);
+    }
+
+    private static PlanRouting.Mode mode(String remaining) {
+        var amount = new BigDecimal(remaining);
+        return PlanRouting.mode(amount, new BigDecimal("100").subtract(amount));
+    }
+
+    @Test
     void pricesStandardAndLongContextsIncludingCacheAndFullPlanOutput() {
         assertThat(ASTRA.maximum(1, 0)).isEqualByComparingTo("26.12");
         assertThat(ASTRA.cost(new TokenUsage(100, 10, 50, 20))).isEqualByComparingTo("0.00086");

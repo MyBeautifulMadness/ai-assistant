@@ -145,7 +145,7 @@ public class DefaultContextManager implements ContextManager {
                 return new PreparedContext(messages, (int) estimate, round > 0);
             }
             var response = llm.chat(new ChatRequest(request.getModel(), summaryPrompt, List.of(),
-                request.getReservedOutputTokens()), context);
+                request.getReservedOutputTokens(), ChatRequest.Purpose.COMPACTION), context);
             var answer = response.getMessage();
             if (response.getFinishReason() != FinishReason.STOP || answer.getRole() != Role.ASSISTANT
                     || !answer.getToolCalls().isEmpty() || answer.getContent() == null || answer.getContent().isBlank()) {

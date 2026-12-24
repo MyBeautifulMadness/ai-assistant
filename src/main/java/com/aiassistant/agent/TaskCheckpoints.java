@@ -6,6 +6,7 @@ import com.aiassistant.contracts.common.ErrorCode;
 import com.aiassistant.contracts.common.ErrorInfo;
 import com.aiassistant.contracts.common.ExecutionContext;
 import com.aiassistant.contracts.llm.Role;
+import com.aiassistant.contracts.llm.ChatRequest.Purpose;
 import com.aiassistant.contracts.llm.ToolCall;
 import com.aiassistant.gateway.ModelInfoService;
 import com.aiassistant.host.HostRecovery;
@@ -72,14 +73,17 @@ class TaskCheckpoints {
         return new Progress(rows.size(), iterations, List.copyOf(pending), answer);
     }
 
-    void beforeChat() {
+    void beforeChat(Purpose purpose) {
         checkWindow();
         // Avoid re-running memory retrieval while waiting for the subscription.
-        if (models.usesSubscription() && !budget.status().isAstraBackgroundAllowed()) throw pause();
+        if (models.usesSubscription()) {
+            if (!budget.status().allowsPlan(purpose)) throw pause();
+        } else if (budget.backgroundStopped()) throw pause();
     }
 
     void beforeTool(ExecutionContext context, int index) {
         checkWindow();
+        if (budget.backgroundStopped()) throw pause();
         int updated = db.update("""
                 UPDATE tasks SET pending_tool_index=? WHERE id=? AND source='BACKGROUND' AND status='RUNNING'
                     AND deadline=? AND pending_tool_index IS NULL
