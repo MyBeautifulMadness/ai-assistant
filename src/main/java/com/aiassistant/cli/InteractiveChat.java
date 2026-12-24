@@ -39,6 +39,9 @@ final class InteractiveChat {
         /memory [страница] Показать общую память
         /forget номер      Удалить факт с подтверждением
         /model             Показать модель, способ подключения и эмбеддинги
+        /budget            Расходы, резерв владельца и темп фоновой работы
+        /limits            Остаток подписки Codex на 5 часов и неделю
+        /host              Состояние сервисов после сна
         /help              Показать команды
         /exit              Выйти из чата""";
 
@@ -62,6 +65,10 @@ final class InteractiveChat {
             out.print("Вы > ");
             out.flush();
             String line = input.readLine();
+            // Windows PowerShell may prefix piped UTF-8 input with a byte order mark.
+            if (line != null && line.startsWith("\uFEFF")) {
+                line = line.substring(1);
+            }
             if (line == null || line.strip().equals("/exit")) {
                 out.println("Чат закрыт.");
                 out.flush();
@@ -88,6 +95,9 @@ final class InteractiveChat {
         switch (parts[0]) {
             case "/start", "/help" -> out.println(HELP);
             case "/model" -> out.println(api.request("model", null, null).path("text").asText("Нет данных о модели."));
+            case "/budget" -> out.println(api.request("budget", null, null).path("text").asText("Нет данных о бюджете."));
+            case "/limits" -> out.println(api.request("limits", null, null).path("text").asText("Нет данных о лимитах."));
+            case "/host" -> out.println(api.request("host", null, null).path("text").asText("Нет данных о сервере."));
             case "/new" -> create(arg.isEmpty() ? "CLI" : arg);
             case "/conversations" -> list("conversations", arg);
             case "/tasks" -> list("tasks", arg);

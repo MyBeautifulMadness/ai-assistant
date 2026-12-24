@@ -11,7 +11,7 @@ import com.aiassistant.contracts.memory.ContextRequest;
 import com.aiassistant.contracts.agent.AgentRequest;
 import com.aiassistant.contracts.system.InstructionProvider;
 import com.aiassistant.context.DefaultContextManager;
-import com.aiassistant.gateway.LiteLlmClient;
+import com.aiassistant.gateway.GatewayFixture;
 import com.sun.net.httpserver.HttpServer;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
@@ -118,7 +118,7 @@ class JdbcMessageHistoryTest {
                 """, task, old.getOwnerId(), old.getConversationId(), old.getWorkspaceId(), old.getTraceId());
             var context = new ExecutionContext(old.getOwnerId(), old.getConversationId(), task, old.getTraceId(),
                 old.getWorkspaceId(), ".", Instant.now().plusSeconds(60));
-            var llm = new LiteLlmClient(mapper, "http://127.0.0.1:" + proxy.getAddress().getPort(), "", 1536);
+            var llm = GatewayFixture.client(mapper, "http://127.0.0.1:" + proxy.getAddress().getPort(), "", 1536);
             var memory = org.mockito.Mockito.spy(new JdbcMemoryService(history, db, llm, "embedding", 1536));
             org.mockito.Mockito.doReturn(List.of()).when(memory).retrieve(org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any());
             var manager = new DefaultContextManager(memory, mock(InstructionProvider.class), llm, mapper, 70, 3, deadline -> "");

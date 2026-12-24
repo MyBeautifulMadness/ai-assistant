@@ -1,5 +1,9 @@
 package com.aiassistant.interfaces.api;
 
+import com.aiassistant.budget.BudgetController;
+import com.aiassistant.budget.BudgetStatus;
+import com.aiassistant.budget.subscription.SubscriptionLimits;
+import com.aiassistant.budget.subscription.SubscriptionMonitor;
 import com.aiassistant.contracts.common.Page;
 import com.aiassistant.contracts.common.PageRequest;
 import com.aiassistant.contracts.memory.Conversation;
@@ -12,6 +16,7 @@ import com.aiassistant.contracts.task.SubmitTaskRequest;
 import com.aiassistant.contracts.task.TaskService;
 import com.aiassistant.interfaces.api.dto.TaskResponse;
 import com.aiassistant.gateway.ModelInfoService;
+import com.aiassistant.host.HostRecovery;
 import com.aiassistant.interfaces.api.dto.ConversationView;
 import com.aiassistant.interfaces.api.dto.CreateConversationBody;
 import com.aiassistant.interfaces.api.dto.MessageView;
@@ -40,9 +45,16 @@ class AssistantController {
     private final ReminderService reminders;
     private final ModelInfoService models;
     private final MemoryService memory;
+    private final BudgetController budget;
+    private final SubscriptionMonitor subscription;
+    private final HostRecovery host;
 
     AssistantController(ConversationService conversations, TaskService tasks, ReminderService reminders,
-            ModelInfoService models, MemoryService memory) {
+            ModelInfoService models, MemoryService memory, BudgetController budget, SubscriptionMonitor subscription,
+            HostRecovery host) {
+        this.host = host;
+        this.subscription = subscription;
+        this.budget = budget;
         this.memory = memory;
         this.conversations = conversations;
         this.tasks = tasks;
@@ -53,6 +65,21 @@ class AssistantController {
     @GetMapping("/model")
     ModelInfoService.Info model() {
         return models.current();
+    }
+
+    @GetMapping("/budget")
+    BudgetStatus budget() {
+        return budget.status();
+    }
+
+    @GetMapping("/limits")
+    SubscriptionLimits limits() {
+        return subscription.current();
+    }
+
+    @GetMapping("/host")
+    HostRecovery.Report host() {
+        return host.status();
     }
 
     @GetMapping("/memory")

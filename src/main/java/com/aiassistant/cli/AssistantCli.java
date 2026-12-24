@@ -108,6 +108,21 @@ public final class AssistantCli implements Callable<Integer> {
         return print(request("model", null, null));
     }
 
+    @Command(name = "budget", description = "Show today's budget and reservations in API-equivalent USD.")
+    int budget() throws IOException, InterruptedException {
+        return print(request("budget", null, null));
+    }
+
+    @Command(name = "limits", description = "Show remaining Codex usage and reset times.")
+    int limits() throws IOException, InterruptedException {
+        return print(request("limits", null, null));
+    }
+
+    @Command(name = "host", description = "Show service checks after sleep.")
+    int host() throws IOException, InterruptedException {
+        return print(request("host", null, null));
+    }
+
     @Command(name = "create", description = "Create a conversation.")
     int create(@Parameters(paramLabel = "TITLE") String title) throws IOException, InterruptedException {
         return print(request("conversations", json.createObjectNode().put("title", title), null));

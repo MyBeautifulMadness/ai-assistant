@@ -6,6 +6,7 @@ import com.aiassistant.contracts.common.ContractException;
 import com.aiassistant.contracts.common.ErrorCode;
 import com.aiassistant.contracts.common.ErrorInfo;
 import com.aiassistant.contracts.task.ClaimedTask;
+import com.aiassistant.contracts.task.Channel;
 import com.aiassistant.contracts.task.TaskService;
 import com.aiassistant.observability.TaskTelemetry;
 import io.opentelemetry.api.trace.SpanKind;
@@ -118,6 +119,9 @@ class TaskWorker {
                 }
             } catch (ContractException exception) {
                 error = exception.getError();
+            } catch (org.springframework.dao.DataAccessResourceFailureException unavailable) {
+                // Reacquire the worker lease before recovering durable checkpoints after a DB disconnect.
+                throw unavailable;
             } catch (RuntimeException exception) {
                 LOG.warn("Agent failed with {}", exception.getClass().getSimpleName());
                 error = new ErrorInfo(ErrorCode.INTERNAL_ERROR, "Agent execution failed", false);
@@ -136,7 +140,12 @@ class TaskWorker {
                     operation.field("chat_iterations", result.getIterations());
                     operation.success();
                 } else {
-                    tasks.fail(context.getTaskId(), error);
+                    boolean background = claimed.getSource() == Channel.BACKGROUND;
+                    if (background && tasks.deferBackground(context.getTaskId(), error)) {
+                        operation.field("deferred", "true");
+                    } else {
+                        tasks.fail(context.getTaskId(), error);
+                    }
                     operation.failure(error.getCode());
                 }
             } finally {

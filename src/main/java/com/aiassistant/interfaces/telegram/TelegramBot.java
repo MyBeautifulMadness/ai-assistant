@@ -1,5 +1,7 @@
 package com.aiassistant.interfaces.telegram;
 
+import com.aiassistant.budget.BudgetController;
+import com.aiassistant.budget.subscription.SubscriptionMonitor;
 import com.aiassistant.config.OwnerIdentity;
 import com.aiassistant.contracts.common.ContractException;
 import com.aiassistant.contracts.common.PageRequest;
@@ -10,6 +12,7 @@ import com.aiassistant.contracts.task.TaskService;
 import com.aiassistant.contracts.task.TaskStatus;
 import com.aiassistant.contracts.task.TaskView;
 import com.aiassistant.gateway.ModelInfoService;
+import com.aiassistant.host.HostRecovery;
 import com.aiassistant.interfaces.DialogCommand;
 import com.aiassistant.interfaces.MemoryCommand;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -34,6 +37,9 @@ class TelegramBot {
     private static final String HELP = """
         Отправьте сообщение или выберите команду.
         /model — показать модель, способ подключения и эмбеддинги
+        /budget — расходы, резерв владельца и темп фоновой работы
+        /limits — остаток подписки Codex на 5 часов и неделю
+        /host — состояние сервисов после сна
         /memory [страница] — факты из общей памяти
         /forget номер — удалить факт с подтверждением
         /new [название] — создать и выбрать диалог
@@ -53,6 +59,9 @@ class TelegramBot {
     private final TelegramTasks telegram;
     private final ModelInfoService models;
     private final MemoryService memory;
+    private final BudgetController budget;
+    private final SubscriptionMonitor subscription;
+    private final HostRecovery host;
     private final UUID owner;
     private final long destination;
     private final Thread polling = Thread.ofVirtual().name("telegram-bot").unstarted(this::poll);
@@ -62,7 +71,11 @@ class TelegramBot {
     private List<UUID> menuTasks = List.of();
 
     TelegramBot(TelegramClient client, OwnerIdentity identity, ConversationService conversations, TaskService tasks,
-            TelegramTasks telegram, ModelInfoService models, MemoryService memory) {
+            TelegramTasks telegram, ModelInfoService models, MemoryService memory, BudgetController budget,
+            SubscriptionMonitor subscription, HostRecovery host) {
+        this.host = host;
+        this.subscription = subscription;
+        this.budget = budget;
         this.memory = memory;
         this.client = client;
         this.identity = identity;
@@ -89,6 +102,7 @@ class TelegramBot {
     private void poll() {
         Long offset = null;
         Instant lastUpdate = Instant.now();
+        long backoff = 2;
         while (!stopping) {
             long retry;
             try {
@@ -106,10 +120,12 @@ class TelegramBot {
                     offset = updateId.longValue() + 1;
                     lastUpdate = Instant.now();
                 }
+                backoff = 2;
                 continue;
             } catch (TelegramClient.Failure e) {
-                LOG.warn("Telegram request failed; retrying after {} seconds", e.retrySeconds());
-                retry = e.retryable() ? e.retrySeconds() : 60;
+                retry = Math.max(e.retrySeconds(), e.retryable() ? backoff : 60);
+                if (backoff == 2) LOG.warn("Telegram unavailable, retrying automatically");
+                backoff = Math.min(60, backoff * 2);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 return;
@@ -187,6 +203,9 @@ class TelegramBot {
         return switch (parts[0]) {
             case "/start", "/help" -> HELP;
             case "/model" -> models.current().getText();
+            case "/budget" -> budget.status().getText();
+            case "/limits" -> subscription.current().getText();
+            case "/host" -> host.status().getText();
             case "/memory", "/forget" -> memoryCommand(parts[0], arg);
             case "/new" -> "Выбран диалог " + conversationLine(telegram.create(owner, arg.isBlank() ? "Telegram" : arg));
             case "/use", "/rename", "/delete" -> dialog(parts[0], arg);
@@ -302,7 +321,7 @@ class TelegramBot {
             return switch (task.getError().getCode()) {
                 case INTERRUPTED -> "Выполнение прервано. Проверьте результат перед повтором.";
                 case RATE_LIMITED -> "Слишком много запросов. Попробуйте позже.";
-                case BUDGET_EXCEEDED -> "Лимит модели исчерпан. Проверьте доступный лимит.";
+                case BUDGET_EXCEEDED -> "Недостаточно бюджета для вызова или исчерпан лимит модели. Проверьте /budget.";
                 case LLM_UNAVAILABLE, LLM_PROTOCOL_ERROR -> "Не удалось получить ответ от модели. Попробуйте позже.";
                 case TIMEOUT, DEADLINE_EXCEEDED -> "Время ожидания истекло. Проверьте результат перед повтором.";
                 case CONTEXT_OVERFLOW -> "Диалог слишком длинный. Начните новый через /new.";

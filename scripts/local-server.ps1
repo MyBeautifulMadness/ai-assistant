@@ -113,9 +113,16 @@ function Invoke-AssistantSupervisor {
     Remove-Item -LiteralPath $stopFile -Force -ErrorAction SilentlyContinue
     Write-ServerEvent 'Supervisor started.'
     $nextCheck = Get-Date
+    $heartbeat = [DateTime]::UtcNow
     $process = Get-AssistantProcess
     while (!(Test-Path $stopFile)) {
         try {
+            $now = [DateTime]::UtcNow
+            if (($now - $heartbeat).TotalSeconds -ge 90) {
+                Write-ServerEvent 'Long pause detected. Rechecking Docker and local services.'
+                $nextCheck = Get-Date
+            }
+            $heartbeat = $now
             if (!$process) {
                 if (Test-AssistantPort) {
                     Write-ServerEvent "Port $port already occupied. Leaving the existing application alone."
@@ -145,9 +152,15 @@ function Invoke-AssistantSupervisor {
                 if (!(Test-Path $stopFile)) { Start-Sleep -Seconds 8 }
             } elseif ((Get-Date) -ge $nextCheck) {
                 $nextCheck = (Get-Date).AddSeconds(60)
+                if (!(Test-DockerReady)) { Start-AssistantStack }
+                if (Test-Path $stopFile) { break }
                 $active = @(docker @compose ps --status running --services)
                 if ($LASTEXITCODE -ne 0 -or ($services | Where-Object { $_ -notin $active })) {
                     Start-AssistantStack
+                }
+                if (!(Test-AssistantHealth)) {
+                    Write-ServerEvent 'Backend health pending. Retrying after 15 seconds.'
+                    $nextCheck = (Get-Date).AddSeconds(15)
                 }
             }
         } catch {

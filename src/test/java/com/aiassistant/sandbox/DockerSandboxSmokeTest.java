@@ -16,7 +16,7 @@ import com.aiassistant.contracts.system.Platform;
 import com.aiassistant.contracts.system.ShellType;
 import com.aiassistant.contracts.tool.ToolDefinition;
 import com.aiassistant.contracts.tool.ToolStatus;
-import com.aiassistant.gateway.LiteLlmClient;
+import com.aiassistant.gateway.GatewayFixture;
 import com.aiassistant.support.ContractFakes;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
@@ -225,7 +225,7 @@ class DockerSandboxSmokeTest {
         String prompt = "Вызови read_file для demo.txt. Верни только содержимое файла.";
         try (var app = workspaceTools(false)) {
             var json = app.getBean(ObjectMapper.class);
-            var llm = new LiteLlmClient(json, "http://127.0.0.1:4000", System.getenv("LITELLM_API_KEY"), 1536);
+            var llm = GatewayFixture.client(json, "http://127.0.0.1:4000", System.getenv("LITELLM_API_KEY"), 1536);
             var history = new ArrayList<>(List.of(new Message(Role.USER, prompt, List.of(), null)));
             var context = ContractFakes.context(history);
             doAnswer(invocation -> {

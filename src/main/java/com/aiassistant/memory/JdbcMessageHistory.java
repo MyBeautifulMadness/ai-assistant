@@ -72,7 +72,28 @@ public class JdbcMessageHistory {
             """, mapper, UUID.randomUUID(), context.getOwnerId(), context.getConversationId(), context.getTaskId(),
             sequence, messageIndex, message.getRole().name(), payload);
         db.update("UPDATE conversations SET next_sequence = next_sequence + 1 WHERE id = ?", context.getConversationId());
+        if (context.workload() == ExecutionContext.Workload.BACKGROUND && message.getRole() == Role.TOOL) {
+            // Atomically publish the result and clear the guard. On an uncertain side effect
+            // the guard remains in PostgreSQL and automatic recovery refuses to replay it.
+            if (db.update("""
+                    UPDATE tasks SET pending_tool_index = NULL WHERE id = ? AND source = 'BACKGROUND'
+                    AND status = 'RUNNING' AND deadline = ? AND pending_tool_index = ?
+                    """, context.getTaskId(), java.sql.Timestamp.from(context.getDeadline()), messageIndex) != 1) {
+                throw error(ErrorCode.CONFLICT, "Tool result no longer belongs to this task attempt");
+            }
+        }
         return stored;
+    }
+
+    public List<StoredMessage> taskHistory(ExecutionContext context) {
+        long next = conversationSequence(context, false);
+        var rows = db.query("""
+                SELECT * FROM messages WHERE owner_id = ? AND conversation_id = ? AND task_id = ? ORDER BY message_index
+                """, mapper, context.getOwnerId(), context.getConversationId(), context.getTaskId());
+        if (!rows.isEmpty() && rows.getLast().getSequence() + 1 != next) {
+            throw error(ErrorCode.CONFLICT, "В диалоге появились другие сообщения. Проверьте фоновую задачу.");
+        }
+        return rows;
     }
 
     public List<StoredMessage> loadHistory(ExecutionContext context, long afterSequence) {

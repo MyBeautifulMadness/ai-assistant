@@ -41,6 +41,14 @@ public final class ModelInfoService implements ModelIdentity {
         return resolve(TIMEOUT);
     }
 
+    public boolean available() {
+        return !route(gateway.deployments(TIMEOUT), chat).isEmpty();
+    }
+
+    public boolean usesSubscription() {
+        return route(gateway.deployments(TIMEOUT), chat).startsWith("chatgpt_plan/");
+    }
+
     @Override
     public String instruction(Instant deadline) {
         Duration remaining = Duration.between(Instant.now(), deadline);
@@ -71,7 +79,7 @@ public final class ModelInfoService implements ModelIdentity {
         return new Info("не определена через LiteLLM", UNKNOWN, UNKNOWN, vectors);
     }
 
-    private static String route(JsonNode routes, String alias) {
+    static String route(JsonNode routes, String alias) {
         // A pool with different targets cannot identify the model of the next request.
         String result = "";
         for (var entry : routes) {

@@ -7,6 +7,9 @@ import java.util.Objects;
 import java.util.UUID;
 
 public final class ExecutionContext {
+    public enum Workload { OWNER, BACKGROUND }
+
+    private final Workload workload;
     private final UUID ownerId;
     private final UUID conversationId;
     private final UUID taskId;
@@ -23,6 +26,12 @@ public final class ExecutionContext {
             @JsonProperty("workspaceId") UUID workspaceId,
             @JsonProperty("cwd") String cwd,
             @JsonProperty("deadline") Instant deadline) {
+        this(ownerId, conversationId, taskId, traceId, workspaceId, cwd, deadline, Workload.OWNER);
+    }
+
+    private ExecutionContext(UUID ownerId, UUID conversationId, UUID taskId, String traceId,
+            UUID workspaceId, String cwd, Instant deadline, Workload workload) {
+        this.workload = workload;
         this.ownerId = Objects.requireNonNull(ownerId, "ownerId");
         this.conversationId = Objects.requireNonNull(conversationId, "conversationId");
         this.taskId = Objects.requireNonNull(taskId, "taskId");
@@ -59,5 +68,15 @@ public final class ExecutionContext {
 
     public Instant getDeadline() {
         return deadline;
+    }
+
+    // Only the internal scheduler can mark work as background. Keep the wire contract unchanged.
+    public ExecutionContext asBackground() {
+        return new ExecutionContext(ownerId, conversationId, taskId, traceId, workspaceId, cwd, deadline,
+                Workload.BACKGROUND);
+    }
+
+    public Workload workload() {
+        return workload;
     }
 }

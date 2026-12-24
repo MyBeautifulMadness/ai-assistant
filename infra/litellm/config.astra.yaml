@@ -17,6 +17,8 @@ general_settings:
   master_key: os.environ/LITELLM_MASTER_KEY
   database_url: os.environ/DATABASE_URL
   fail_closed_budget_enforcement: true
+router_settings:
+  num_retries: 0
 litellm_settings:
   custom_provider_map:
     - provider: chatgpt_plan

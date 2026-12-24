@@ -10,7 +10,7 @@ import com.aiassistant.contracts.llm.ChatRequest;
 import com.aiassistant.contracts.llm.Message;
 import com.aiassistant.contracts.llm.Role;
 import com.aiassistant.contracts.llm.ToolCall;
-import com.aiassistant.gateway.LiteLlmClient;
+import com.aiassistant.gateway.GatewayFixture;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.sun.net.httpserver.HttpServer;
 import io.opentelemetry.api.trace.Span;
@@ -72,7 +72,7 @@ class TaskTelemetryTest {
                 var root = Span.current().getSpanContext();
                 assertThat(root.getTraceId()).isEqualTo(context.getTraceId());
                 var json = new ObjectMapper();
-                var client = new LiteLlmClient(json, baseUrl, "private-key", 2, telemetry);
+                var client = GatewayFixture.client(json, baseUrl, "private-key", 2, telemetry);
                 client.chat(new ChatRequest("assistant-chat",
                         List.of(new Message(Role.USER, "private-prompt", List.of(), null)), List.of(), 16),
                         context);

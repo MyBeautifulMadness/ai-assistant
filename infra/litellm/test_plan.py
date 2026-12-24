@@ -23,6 +23,15 @@ def completed(output):
 
 
 class GatewayTest(unittest.IsolatedAsyncioTestCase):
+    def test_usage_preserves_cached_reads_and_writes(self):
+        response = dict(model=auth.ASTRA,
+                        output=[dict(type="message", content=[dict(type="output_text", text="ok")])],
+                        usage=dict(input_tokens=42, output_tokens=7, total_tokens=49,
+                                   input_tokens_details=dict(cached_tokens=20, cache_write_tokens=12)))
+        details = bridge.completion(response, 100).model_dump()["usage"]["prompt_tokens_details"]
+        self.assertEqual(details["cached_tokens"], 20)
+        self.assertEqual(details["cache_write_tokens"], 12)
+
     async def test_native_tool_loop_through_litellm(self):
         requests = []
 

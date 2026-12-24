@@ -51,6 +51,9 @@ def completion(response, limit):
     if not text and not calls:
         raise ValueError("Empty ChatGPT response")
     usage = response["usage"]
+    details = usage.get("input_tokens_details") or {}
+    prompt_details = {key: details[key] for key in ("cached_tokens", "cache_write_tokens")
+                      if details.get(key) is not None}
     reason = "tool_calls" if calls else "stop"
     # This route rejects max_output_tokens. Never run a tool from an over-limit answer.
     if limit is not None and usage["output_tokens"] > limit:
@@ -60,6 +63,7 @@ def completion(response, limit):
         choices=[dict(index=0, finish_reason=reason,
                       message=dict(role="assistant", content="".join(text) or None, tool_calls=calls or None))],
         usage=dict(prompt_tokens=usage["input_tokens"], completion_tokens=usage["output_tokens"],
+                   prompt_tokens_details=prompt_details,
                    total_tokens=usage["total_tokens"]))
 
 

@@ -19,7 +19,7 @@ import java.util.concurrent.atomic.AtomicReference;
 
 @Component
 @ConditionalOnProperty(name = "assistant.telegram.enabled", havingValue = "true")
-class TelegramClient {
+public class TelegramClient {
     private static final int MESSAGE_SIZE = 3900;
     private final HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build();
     private final ObjectMapper json;
@@ -41,6 +41,17 @@ class TelegramClient {
             throw new IllegalArgumentException("TELEGRAM_BOT_TOKEN must be configured for Telegram");
         }
         return URI.create("https://api.telegram.org/bot" + token + "/");
+    }
+
+    public boolean reachable() {
+        try {
+            return call("getMe", json.createObjectNode()).path("is_bot").asBoolean();
+        } catch (InterruptedException stopped) {
+            Thread.currentThread().interrupt();
+            return false;
+        } catch (Failure unavailable) {
+            return false;
+        }
     }
 
     JsonNode updates(Long offset, boolean pending) throws Failure, InterruptedException {

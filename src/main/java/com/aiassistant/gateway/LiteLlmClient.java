@@ -1,5 +1,6 @@
 package com.aiassistant.gateway;
 
+import com.aiassistant.budget.BudgetController;
 import com.aiassistant.contracts.common.ContractException;
 import com.aiassistant.contracts.common.ErrorCode;
 import com.aiassistant.contracts.common.ErrorInfo;
@@ -25,7 +26,6 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.opentelemetry.api.trace.SpanKind;
 import io.opentelemetry.api.trace.propagation.W3CTraceContextPropagator;
 import io.opentelemetry.context.Context;
-import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
@@ -40,6 +40,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
+import java.util.Objects;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
@@ -53,15 +54,13 @@ public class LiteLlmClient implements LlmClient {
     private final String apiKey;
     private final int dimensions;
     private final TaskTelemetry telemetry;
+    private final BudgetController budget;
 
-    public LiteLlmClient(ObjectMapper json, String baseUrl, String apiKey, int dimensions) {
-        this(json, baseUrl, apiKey, dimensions, TaskTelemetry.local());
-    }
-
-    @Autowired
     public LiteLlmClient(ObjectMapper json, @Value("${assistant.llm.base-url}") String baseUrl,
             @Value("${assistant.llm.api-key}") String apiKey,
-            @Value("${assistant.llm.embedding-dimensions}") int dimensions, TaskTelemetry telemetry) {
+            @Value("${assistant.llm.embedding-dimensions}") int dimensions, TaskTelemetry telemetry,
+            BudgetController budget) {
+        this.budget = Objects.requireNonNull(budget);
         this.json = json;
         this.telemetry = telemetry;
         this.baseUrl = baseUrl.replaceFirst("/+$", "");
@@ -91,7 +90,7 @@ public class LiteLlmClient implements LlmClient {
                 if (payload != null && payload.path("data").isArray()) return payload.path("data");
             }
         } catch (IOException ignored) {
-            // Metadata access is optional. A failed lookup must not block chat.
+            // The identity command can show "unknown". Billable requests require a known route.
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
         }
@@ -112,7 +111,8 @@ public class LiteLlmClient implements LlmClient {
                         .set("parameters", tool.getParameters());
             }
         }
-        JsonNode response = post("/v1/chat/completions", body, context);
+        Reply reply = post("/v1/chat/completions", body, context);
+        JsonNode response = reply.body();
         JsonNode choices = response.path("choices");
         if (!choices.isArray() || choices.size() != 1) {
             throw protocolError();
@@ -140,7 +140,7 @@ public class LiteLlmClient implements LlmClient {
         }
         try {
             Message decoded = new Message(Role.ASSISTANT, content.textValue(), calls, null);
-            return new ChatResponse(decoded, finish, usage(response, true), requiredText(response, "model"));
+            return new ChatResponse(decoded, finish, reply.usage(), requiredText(response, "model"));
         } catch (IllegalArgumentException ignored) {
             throw protocolError();
         }
@@ -190,7 +190,8 @@ public class LiteLlmClient implements LlmClient {
         ObjectNode body = json.createObjectNode().put("model", request.getModel()).put("encoding_format", "float");
         var inputs = body.putArray("input");
         request.getInputs().forEach(inputs::add);
-        JsonNode response = post("/v1/embeddings", body, context);
+        Reply reply = post("/v1/embeddings", body, context);
+        JsonNode response = reply.body();
         JsonNode data = response.path("data");
         if (!data.isArray() || data.size() != request.getInputs().size()) {
             throw protocolError();
@@ -214,20 +215,35 @@ public class LiteLlmClient implements LlmClient {
             }
             vectors.set(index.intValue(), vector);
         }
-        return new EmbeddingResponse(requiredText(response, "model"), vectors, usage(response, false));
+        return new EmbeddingResponse(requiredText(response, "model"), vectors, reply.usage());
     }
 
-    private JsonNode post(String path, ObjectNode body, ExecutionContext context) {
+    private record Reply(JsonNode body, TokenUsage usage) {}
+
+    private Reply post(String path, ObjectNode body, ExecutionContext context) {
         boolean chat = path.equals("/v1/chat/completions");
         try (var operation = telemetry.start(chat ? "llm.chat" : "llm.embed", SpanKind.CLIENT, context)) {
-            operation.field("model_alias", body.path("model").asText());
-            try {
-                var payload = exchange(path, body, context, operation);
-                var usage = payload.path("usage");
-                recordTokens(operation, "input_tokens", usage.path("prompt_tokens"));
-                recordTokens(operation, "output_tokens", usage.path("completion_tokens"));
+            String alias = body.path("model").asText();
+            operation.field("model_alias", alias);
+            operation.field("workload", context.workload().name());
+            try (var hold = budget.reserve(context, deployment(alias, context), chat,
+                    body.path("max_completion_tokens").asInt(), body.path("input").size())) {
+                operation.field("budget_max_usd", hold.maximum().toPlainString());
+                var payload = exchange(path, body, context, operation, hold);
+                // Charge even if the answer later fails tool/format validation or the task expires.
+                var usage = usage(payload, chat);
+                if (usage != null) {
+                    operation.field("budget_cost_usd", hold.settle(usage).toPlainString());
+                    operation.field("input_tokens", usage.getInputTokens());
+                    operation.field("output_tokens", usage.getOutputTokens());
+                    operation.field("cached_tokens", usage.getCachedTokens());
+                    operation.field("cache_write_tokens", usage.getCacheWriteTokens());
+                } else {
+                    operation.field("budget_state", "UNKNOWN");
+                }
+                remainingTime(context);
                 operation.success();
-                return payload;
+                return new Reply(payload, usage);
             } catch (ContractException failure) {
                 operation.failure(failure.getError().getCode());
                 throw failure;
@@ -235,7 +251,14 @@ public class LiteLlmClient implements LlmClient {
         }
     }
 
-    private JsonNode exchange(String path, ObjectNode body, ExecutionContext context, TaskTelemetry.Operation operation) {
+    private String deployment(String alias, ExecutionContext context) {
+        Duration remaining = remainingTime(context);
+        Duration timeout = remaining.compareTo(Duration.ofSeconds(2)) < 0 ? remaining : Duration.ofSeconds(2);
+        return ModelInfoService.route(deployments(timeout), alias);
+    }
+
+    private JsonNode exchange(String path, ObjectNode body, ExecutionContext context, TaskTelemetry.Operation operation,
+            BudgetController.Hold hold) {
         Duration remaining = remainingTime(context);
         HttpRequest.Builder builder = HttpRequest.newBuilder(URI.create(baseUrl + path))
                 .timeout(remaining).header("Content-Type", "application/json")
@@ -261,7 +284,6 @@ public class LiteLlmClient implements LlmClient {
                 pending.cancel(true);
             }
         }
-        remainingTime(context);
         int status = response.statusCode();
         operation.field("http_status", status);
         response.headers().firstValue("x-litellm-call-id")
@@ -270,7 +292,18 @@ public class LiteLlmClient implements LlmClient {
         response.headers().firstValue("x-litellm-response-cost")
                 .ifPresent(cost -> recordCost(operation, cost));
         if (status < 200 || status >= 300) {
-            throw gatewayFailure(status, response.body());
+            // Usage takes precedence over an HTTP error. Only clear pre-generation
+            // rejections can release the hold. A timeout or 5xx is ambiguous.
+            JsonNode errorPayload = readErrorPayload(response.body());
+            if (errorPayload.hasNonNull("usage")) {
+                operation.field("budget_cost_usd", hold.settle(usage(errorPayload, path.equals("/v1/chat/completions")))
+                        .toPlainString());
+            } else {
+                switch (status) {
+                    case 400, 401, 403, 404, 413, 422, 429 -> hold.rejected();
+                }
+            }
+            throw gatewayFailure(status, errorPayload.path("error"));
         }
         try {
             JsonNode payload = json.reader().with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
@@ -281,12 +314,6 @@ public class LiteLlmClient implements LlmClient {
             return payload;
         } catch (JsonProcessingException ignored) {
             throw protocolError();
-        }
-    }
-
-    private static void recordTokens(TaskTelemetry.Operation operation, String field, JsonNode value) {
-        if (value.isIntegralNumber() && value.canConvertToLong() && value.longValue() >= 0) {
-            operation.field(field, value.longValue());
         }
     }
 
@@ -301,8 +328,7 @@ public class LiteLlmClient implements LlmClient {
         }
     }
 
-    private ContractException gatewayFailure(int status, String body) {
-        JsonNode error = readGatewayError(body);
+    private ContractException gatewayFailure(int status, JsonNode error) {
         if ("budget_exceeded".equals(error.path("type").asText())
                 || "credit_balance_exhausted".equals(error.at("/provider_specific_fields/code").asText())
                 || "insufficient_quota".equals(error.path("code").asText())
@@ -318,11 +344,11 @@ public class LiteLlmClient implements LlmClient {
         return failure(ErrorCode.LLM_UNAVAILABLE, "LiteLLM returned HTTP " + status, status >= 500);
     }
 
-    private JsonNode readGatewayError(String body) {
+    private JsonNode readErrorPayload(String body) {
         try {
             JsonNode payload = json.readTree(body);
             if (payload != null) {
-                return payload.path("error");
+                return payload;
             }
         } catch (JsonProcessingException ignored) {
             // Fall back to the HTTP status without exposing the upstream body.
@@ -344,8 +370,18 @@ public class LiteLlmClient implements LlmClient {
             return null;
         }
         JsonNode output = usage.path("completion_tokens");
-        return new TokenUsage(tokenCount(usage.path("prompt_tokens")),
-                !chat && (output.isMissingNode() || output.isNull()) ? 0 : tokenCount(output));
+        JsonNode details = usage.path("prompt_tokens_details");
+        try {
+            return new TokenUsage(tokenCount(usage.path("prompt_tokens")),
+                    !chat && (output.isMissingNode() || output.isNull()) ? 0 : tokenCount(output),
+                    optionalCount(details.path("cached_tokens")), optionalCount(details.path("cache_write_tokens")));
+        } catch (IllegalArgumentException invalid) {
+            throw protocolError();
+        }
+    }
+
+    private static long optionalCount(JsonNode value) {
+        return value.isMissingNode() || value.isNull() ? 0 : tokenCount(value);
     }
 
     private static long tokenCount(JsonNode value) {

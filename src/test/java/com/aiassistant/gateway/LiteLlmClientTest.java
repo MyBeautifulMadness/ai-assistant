@@ -40,7 +40,7 @@ class LiteLlmClientTest {
     @BeforeEach
     void startServer() throws IOException {
         server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
-        client = new LiteLlmClient(json, "http://127.0.0.1:" + server.getAddress().getPort() + "/", "test-key", 2);
+        client = GatewayFixture.client(json, "http://127.0.0.1:" + server.getAddress().getPort() + "/", "test-key", 2);
     }
 
     @AfterEach
@@ -91,7 +91,7 @@ class LiteLlmClientTest {
     }
 
     @Test
-    void metadataFailureDoesNotLeakDetailsOrDisableChat() {
+    void metadataFailureDoesNotLeakDetailsInModelDescription() {
         reply("/v1/model/info", 403, "{\"error\":\"private\"}");
         var service = new ModelInfoService(client, "chat", "memory", "Plus");
         assertEquals("не определена через LiteLLM", service.current().model());

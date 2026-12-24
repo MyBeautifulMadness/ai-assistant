@@ -22,6 +22,7 @@ import com.aiassistant.contracts.tool.ToolRegistry;
 import com.aiassistant.contracts.tool.ToolResult;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
@@ -39,6 +40,12 @@ public class DefaultAgent implements Agent {
     private final int windowTokens;
     private final int reservedOutputTokens;
     private final int maxIterations;
+    private TaskCheckpoints checkpoints;
+
+    @Autowired
+    void setCheckpoints(TaskCheckpoints checkpoints) {
+        this.checkpoints = checkpoints;
+    }
 
     public DefaultAgent(LlmClient llm, ContextManager contextManager, ToolRegistry toolRegistry,
             ToolExecutor toolExecutor, ObjectMapper json,
@@ -65,13 +72,20 @@ public class DefaultAgent implements Agent {
     public AgentResult run(AgentRequest request) {
         ExecutionContext execution = request.getContext();
         checkDeadline(execution);
+        boolean background = execution.workload() == ExecutionContext.Workload.BACKGROUND;
+        if (background && checkpoints == null) {
+            throw failure(ErrorCode.INTERNAL_ERROR, "Background execution requires a checkpoint store");
+        }
+        var progress = background ? checkpoints.restore(execution) : TaskCheckpoints.Progress.NEW;
+        if (progress.answer() != null) return new AgentResult(progress.answer(), progress.iterations());
+        int nextIndex = tools(progress.pending(), progress.nextIndex(), execution);
+        if (background) checkpoints.beforeChat();
         contextManager.begin(request);
         ContextRequest contextRequest = new ContextRequest(model, toolRegistry.definitions(execution),
                 windowTokens, reservedOutputTokens);
-        int nextIndex = 1;
-
-        for (int iteration = 0; iteration < maxIterations; iteration++) {
+        for (int iteration = progress.iterations(); iteration < maxIterations; iteration++) {
             checkDeadline(execution);
+            if (background && iteration > progress.iterations()) checkpoints.beforeChat();
             PreparedContext prepared = contextManager.prepare(contextRequest, execution);
             checkDeadline(execution);
             ChatRequest chat = new ChatRequest(model, prepared.getMessages(), contextRequest.getTools(),
@@ -86,15 +100,21 @@ public class DefaultAgent implements Agent {
                 return new AgentResult(assistant.getContent(), iteration + 1);
             }
 
-            for (ToolCall call : assistant.getToolCalls()) {
-                checkDeadline(execution);
-                ToolResult result = toolExecutor.execute(call, execution);
-                Message toolMessage = new Message(Role.TOOL, serialize(result), List.of(), call.getId());
-                contextManager.append(toolMessage, nextIndex++, execution);
-            }
+            nextIndex = tools(assistant.getToolCalls(), nextIndex, execution);
         }
         checkDeadline(execution);
         throw failure(ErrorCode.ITERATION_LIMIT, "Agent reached the chat iteration limit");
+    }
+
+    private int tools(List<ToolCall> calls, int index, ExecutionContext execution) {
+        for (ToolCall call : calls) {
+            checkDeadline(execution);
+            if (execution.workload() == ExecutionContext.Workload.BACKGROUND) checkpoints.beforeTool(execution, index);
+            ToolResult result = toolExecutor.execute(call, execution);
+            Message toolMessage = new Message(Role.TOOL, serialize(result), List.of(), call.getId());
+            contextManager.append(toolMessage, index++, execution);
+        }
+        return index;
     }
 
     private static void validateResponse(ChatResponse response) {

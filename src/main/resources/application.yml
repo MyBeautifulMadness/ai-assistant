@@ -30,6 +30,21 @@ management:
     health:
       show-details: never
 assistant:
+  host:
+    from: ${HOST_AVAILABLE_FROM:10:00}
+    until: ${HOST_AVAILABLE_UNTIL:00:00}
+    buffer: ${HOST_SHUTDOWN_BUFFER:30m}
+    recovery: ${HOST_RECOVERY_ENABLED:${assistant.local.server:false}}
+  subscription:
+    codex-executable: ${SUBSCRIPTION_CODEX_EXECUTABLE:}
+  budget:
+    daily-usd: ${BUDGET_DAILY_USD:35}
+    zone: ${BUDGET_ZONE:Asia/Tomsk}
+    owner-start: ${BUDGET_OWNER_START:16:00}
+    owner-end: ${BUDGET_OWNER_END:00:00}
+    owner-idle: ${BUDGET_OWNER_IDLE:30m}
+    subscription-reserve-percent: ${BUDGET_SUBSCRIPTION_RESERVE_PERCENT:15}
+    background-interval: ${BUDGET_BACKGROUND_INTERVAL:60s}
   telemetry:
     traces-endpoint: ${OTEL_TRACES_ENDPOINT:}
   llm:
