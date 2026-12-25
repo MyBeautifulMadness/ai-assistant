@@ -1,10 +1,17 @@
 """LiteLLM provider for the assistant's non-streaming Chat Completions contract."""
 import asyncio
+import hashlib
 import json
 import os
+import re
+import time
+from contextlib import asynccontextmanager
 
 import httpx
 import litellm
+from websockets.asyncio.client import connect
+from websockets.exceptions import InvalidStatus, WebSocketException
+from websockets.protocol import State
 
 from plan_auth import API, ASTRA, SOL, SignInRequired, access_token
 
@@ -59,7 +66,7 @@ def request_body(messages, tools, model=ASTRA, *, optimize=None):
     return body
 
 
-def completion(response, limit):
+def completion(response, limit, transport="http"):
     text, calls = [], []
     for item in response["output"]:
         if item["type"] == "function_call":
@@ -79,6 +86,19 @@ def completion(response, limit):
     details = usage.get("input_tokens_details") or {}
     prompt_details = {key: details[key] for key in ("cached_tokens", "cache_write_tokens")
                       if details.get(key) is not None}
+    if os.getenv("CONTEXT_CACHE_DIAGNOSTICS", "false").lower() == "true":
+        # Inspect the Responses stream before LiteLLM normalizes it. Never log the body,
+        # a request ID, a cache key or an unvalidated upstream value.
+        def count(value):
+            return value if type(value) is int and value >= 0 else None
+        print(json.dumps({
+            "event": "plan_cache_usage",
+            "transport": transport,
+            "model": next((m for m in (ASTRA, SOL) if response["model"].startswith(m)), None),
+            "input_tokens": count(usage.get("input_tokens")),
+            "cached_tokens": count(details.get("cached_tokens")),
+            "cache_write_tokens": count(details.get("cache_write_tokens")),
+        }), flush=True)
     reason = "tool_calls" if calls else "stop"
     # This route rejects max_output_tokens. Never run a tool from an over-limit answer.
     if limit is not None and usage["output_tokens"] > limit:
@@ -104,6 +124,17 @@ def fail(code, status, model=ASTRA):
                            model=model, llm_provider="chatgpt_plan")
 
 
+def result(event, limit, model, transport):
+    if event["type"] == "response.completed":
+        actual = event["response"]["model"]
+        if actual != model and not actual.startswith(model + "-"):
+            fail(None, 502, model)
+        return completion(event["response"], limit, transport)
+    if event["type"] in ("response.failed", "response.incomplete", "error"):
+        error = event.get("response", event).get("error") or event
+        fail(error.get("code"), 502, model)
+
+
 async def consume(response, limit, model=ASTRA):
     if response.status_code != 200:
         raw = await response.aread()
@@ -118,19 +149,109 @@ async def consume(response, limit, model=ASTRA):
         payload = line[5:].strip()
         if payload == "[DONE]":
             break
-        event = json.loads(payload)
-        if event["type"] == "response.completed":
-            actual = event["response"]["model"]
-            if actual != model and not actual.startswith(model + "-"):
-                fail(None, 502, model)
-            return completion(event["response"], limit)
-        if event["type"] in ("response.failed", "response.incomplete", "error"):
-            error = event.get("response", event).get("error") or event
-            fail(error.get("code"), 502, model)
+        answer = result(json.loads(payload), limit, model, "http")
+        if answer is not None:
+            return answer
+    fail(None, 502, model)
+
+
+class PlanSockets:
+    """One in-flight request per connection. Never hold prompts, answers or response IDs."""
+    CAPACITY = 8
+    IDLE_SECONDS = 600
+
+    def __init__(self):
+        self.idle = {}
+        self.busy = set()
+
+    def expire(self, key):
+        ws, timer, _ = self.idle.pop(key)
+        timer.cancel()
+        asyncio.create_task(ws.close())
+
+    async def reusable(self, ws, expires):
+        remaining = expires - time.time()
+        if ws.state != State.OPEN or remaining <= 0:
+            return False
+        if remaining > self.IDLE_SECONDS - 30:
+            return True
+        # A Windows sleep/resume can leave a half-open TCP connection. Ping before submitting.
+        try:
+            async with asyncio.timeout(3):
+                pong = await ws.ping()
+                await pong
+            return True
+        except (OSError, WebSocketException):
+            return False
+
+    @asynccontextmanager
+    async def acquire(self, model, scope, token):
+        # A renewed grant or account change must never inherit an authenticated connection.
+        loop = asyncio.get_running_loop()
+        key = (loop, model, scope, hashlib.sha256(token.encode()).digest())
+        if key in self.busy or len(self.busy) >= self.CAPACITY:
+            yield None
+            return
+        self.busy.add(key)
+        ws = None
+        try:
+            if key in self.idle:
+                ws, timer, expires = self.idle.pop(key)
+                timer.cancel()
+                if not await self.reusable(ws, expires):
+                    await ws.close()
+                    ws = None
+            elif len(self.idle) + len(self.busy) > self.CAPACITY:
+                self.expire(next(iter(self.idle)))
+            reused = ws is not None
+            if ws is None:
+                try:
+                    ws = await connect(API.replace("https://", "wss://") + "/responses",
+                                       additional_headers={"Authorization": "Bearer " + token},
+                                       open_timeout=10, close_timeout=2)
+                except InvalidStatus as error:
+                    if error.response.status_code in (401, 403, 429):
+                        fail(None, error.response.status_code, model)
+                except (OSError, WebSocketException):
+                    pass  # No inference submitted. HTTP is still safe.
+            if ws is None:
+                yield None
+                return
+            yield ws, reused
+            # Only a successfully completed, fully consumed response reaches this point.
+            if ws.state == State.OPEN:
+                timer = loop.call_later(self.IDLE_SECONDS, self.expire, key)
+                self.idle[key] = (ws, timer, time.time() + self.IDLE_SECONDS)
+                ws = None
+        finally:
+            self.busy.discard(key)
+            if ws is not None:
+                await ws.close()
+
+
+async def websocket_completion(connection, body, scope, limit):
+    ws, reused = connection
+    model = body["model"]
+    # Full replay keeps Java's compaction, memory deletions and tool selection authoritative.
+    request = dict(body, type="response.create", prompt_cache_key=scope)
+    del request["stream"]
+    payload = json.dumps(request, ensure_ascii=False, separators=(",", ":"))
+    if len(payload.encode("utf-8")) > 65536:
+        fail(None, 413, model)
+    async with asyncio.timeout(120):
+        await ws.send(payload)
+        async for message in ws:
+            answer = result(json.loads(message), limit, model, "ws_reused" if reused else "ws_new")
+            if answer is not None:
+                return answer
     fail(None, 502, model)
 
 
 class PlanProvider(litellm.CustomLLM):
+    def __init__(self):
+        super().__init__()
+        self.sockets = PlanSockets()
+
     async def acompletion(self, model, messages, optional_params, **kwargs):
         if model not in (ASTRA, SOL) or optional_params.get("stream"):
             fail(None, 400)
@@ -138,13 +259,20 @@ class PlanProvider(litellm.CustomLLM):
         limit = optional_params.get("max_completion_tokens", optional_params.get("max_tokens"))
         try:
             token = await asyncio.to_thread(access_token)
+            scope = optional_params.get("prompt_cache_key")
+            if (isinstance(scope, str) and re.fullmatch("[0-9a-f]{64}", scope)
+                    and os.getenv("CONTEXT_PROMPT_CACHE", "true").lower() == "true"
+                    and os.getenv("CONTEXT_CACHE_WEBSOCKET", "true").lower() == "true"):
+                async with self.sockets.acquire(model, scope, token) as connection:
+                    if connection is not None:
+                        return await websocket_completion(connection, body, scope, limit)
             async with httpx.AsyncClient(timeout=120) as client:
                 async with client.stream("POST", API + "/responses", json=body,
                                          headers={"Authorization": "Bearer " + token}) as response:
                     return await consume(response, limit, model)
         except SignInRequired:
             fail(None, 401, model)
-        except (httpx.HTTPError, KeyError, TypeError, ValueError):
+        except (httpx.HTTPError, WebSocketException, OSError, KeyError, TypeError, ValueError):
             fail(None, 502, model)
 
 

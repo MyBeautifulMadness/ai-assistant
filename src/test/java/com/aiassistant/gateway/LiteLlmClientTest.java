@@ -27,6 +27,7 @@ import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -100,6 +101,25 @@ class LiteLlmClientTest {
     }
 
     @Test
+    void planScopeChangesWithDialogOwnerWorkspaceAndModelButNotTask() {
+        var owner = UUID.randomUUID();
+        var dialog = UUID.randomUUID();
+        var workspace = UUID.randomUUID();
+        var key = LiteLlmClient.cacheKey(task(owner, dialog, workspace), "sol");
+        assertTrue(key.matches("[0-9a-f]{64}"));
+        assertEquals(key, LiteLlmClient.cacheKey(task(owner, dialog, workspace), "sol"));
+        assertNotEquals(key, LiteLlmClient.cacheKey(task(UUID.randomUUID(), dialog, workspace), "sol"));
+        assertNotEquals(key, LiteLlmClient.cacheKey(task(owner, UUID.randomUUID(), workspace), "sol"));
+        assertNotEquals(key, LiteLlmClient.cacheKey(task(owner, dialog, UUID.randomUUID()), "sol"));
+        assertNotEquals(key, LiteLlmClient.cacheKey(task(owner, dialog, workspace), "astra"));
+    }
+
+    private static ExecutionContext task(UUID owner, UUID dialog, UUID workspace) {
+        return new ExecutionContext(owner, dialog, UUID.randomUUID(), "1".repeat(32),
+                workspace, ".", Instant.now().plusSeconds(5));
+    }
+
+    @Test
     void readsTextAndUsageWithoutSendingToolDefinitions() {
         reply("/v1/chat/completions", 200, """
                 {"model":"provider-model","choices":[{"finish_reason":"stop",
@@ -116,6 +136,7 @@ class LiteLlmClientTest {
         assertEquals("assistant-chat", requestBody.get().path("model").asText());
         assertEquals(64, requestBody.get().path("max_completion_tokens").asInt());
         assertFalse(requestBody.get().has("tools"));
+        assertFalse(requestBody.get().has("prompt_cache_key"));
     }
 
     @Test
@@ -156,6 +177,7 @@ class LiteLlmClientTest {
         assertEquals(List.of(List.of(1.0, 2.0), List.of(3.0, 4.0)), response.getVectors());
         assertEquals("first", requestBody.get().at("/input/0").asText());
         assertEquals(0, response.getUsage().getOutputTokens());
+        assertFalse(requestBody.get().has("prompt_cache_key"));
     }
 
     @Test

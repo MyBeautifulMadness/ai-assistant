@@ -1,10 +1,12 @@
 """Run with the same LiteLLM image as the gateway. No real account or inference required."""
+import asyncio
 import json
+import os
 import tempfile
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import httpx
 import litellm
@@ -37,6 +39,37 @@ class GatewayTest(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(details.get("cache_write_tokens"))
         response["usage"].pop("input_tokens_details")
         self.assertFalse(bridge.completion(response, 100).model_dump()["usage"].get("prompt_tokens_details"))
+
+    async def test_cache_counts_from_stream_to_chat_completions(self):
+        # Match the two distinct wire formats. A missing counter must not turn into zero.
+        for read, write in [(0, 0), (0, 1300), (1300, 40), (1234, None), (None, None)]:
+            with self.subTest(read=read, write=write):
+                details = {k: v for k, v in (("cached_tokens", read), ("cache_write_tokens", write)) if v is not None}
+                usage = dict(input_tokens=2100, output_tokens=7, total_tokens=2107, input_tokens_details=details)
+                response = dict(model=auth.SOL, usage=usage, id="do-not-log-this-id",
+                                output=[dict(type="message", content=[dict(type="output_text", text="private-reply")])])
+
+                def upstream(request):
+                    body = json.loads(request.content)
+                    self.assertNotIn("prompt_cache_options", body)
+                    self.assertNotIn("prompt_cache_breakpoint", json.dumps(body))
+                    return httpx.Response(200, text=event("response.completed", response=response))
+
+                client = httpx.AsyncClient(transport=httpx.MockTransport(upstream))
+                litellm.custom_provider_map = [{"provider": "chatgpt_plan", "custom_handler": bridge.provider}]
+                litellm.utils.custom_llm_setup()
+                with patch.object(bridge, "access_token", return_value="fake-test-token"), \
+                        patch.object(bridge.httpx, "AsyncClient", return_value=client), \
+                        patch.dict(os.environ, CONTEXT_CACHE_DIAGNOSTICS="true"), \
+                        patch.object(bridge, "print", create=True) as diagnostic:
+                    result = await litellm.acompletion(model="chatgpt_plan/" + auth.SOL, stream=False,
+                        messages=[dict(role="user", content="private-question")], num_retries=0)
+                diagnostic.assert_called_once()
+                self.assertEqual(json.loads(diagnostic.call_args.args[0]), dict(event="plan_cache_usage",
+                        transport="http", model=auth.SOL, input_tokens=2100, cached_tokens=read, cache_write_tokens=write))
+                forwarded = result.model_dump()["usage"].get("prompt_tokens_details") or {}
+                self.assertEqual(forwarded.get("cached_tokens"), read)
+                self.assertEqual(forwarded.get("cache_write_tokens"), write)
 
     async def test_native_tool_loop_through_litellm(self):
         for model in (auth.ASTRA, auth.SOL):
@@ -135,6 +168,141 @@ class GatewayTest(unittest.IsolatedAsyncioTestCase):
         limited = await bridge.consume(httpx.Response(200, text=completed([call])), 5)
         self.assertEqual(limited.choices[0].finish_reason, "length")
         self.assertFalse(limited.choices[0].message.tool_calls)
+
+
+class FakeSocket:
+    def __init__(self, *events):
+        self.state = bridge.State.OPEN
+        self.events = list(events)
+        self.requests = []
+
+    async def close(self):
+        self.state = bridge.State.CLOSED
+
+    async def send(self, payload):
+        self.requests.append(json.loads(payload))
+
+    async def __aiter__(self):
+        while self.events:
+            yield json.dumps(self.events.pop(0))
+
+
+def ws_answer(read=0, model=auth.SOL):
+    return dict(type="response.completed", response=dict(model=model,
+                output=[dict(type="message", content=[dict(type="output_text", text="ok")])],
+                usage=dict(input_tokens=2100, output_tokens=7, total_tokens=2107,
+                           input_tokens_details=dict(cached_tokens=read, cache_write_tokens=0))))
+
+
+class SocketTest(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.provider = bridge.PlanProvider()
+        self.scope = "a" * 64
+        self.messages = [dict(role="user", content="First")]
+        self.enterContext(patch.dict(os.environ, CONTEXT_PROMPT_CACHE="true", CONTEXT_CACHE_WEBSOCKET="true"))
+        self.enterContext(patch.object(bridge, "access_token", return_value="test"))
+        self.connect = self.enterContext(patch.object(bridge, "connect", new_callable=AsyncMock))
+
+    async def call(self):
+        return await self.provider.acompletion(auth.SOL, self.messages, dict(prompt_cache_key=self.scope))
+
+    async def test_real_litellm_dispatch_replays_only_current_java_input(self):
+        ws = self.connect.return_value = FakeSocket(ws_answer(), ws_answer(1700))
+        litellm.custom_provider_map = [{"provider": "chatgpt_plan", "custom_handler": self.provider}]
+        litellm.utils.custom_llm_setup()
+        for i in range(2):
+            tool = dict(type="function", function=dict(name=["read_file", "remember"][i],
+                        parameters=dict(type="object", properties={})))
+            response = await litellm.acompletion(model="chatgpt_plan/" + auth.SOL, stream=False,
+                        messages=self.messages, tools=[tool], prompt_cache_key=self.scope, num_retries=0)
+            self.messages.extend([dict(role="assistant", content="ok"), dict(role="user", content="Next")])
+        self.connect.assert_awaited_once()
+        self.assertEqual(self.connect.call_args.args[0], "wss://api.openai.com/v1/responses")
+        first, second = ws.requests
+        self.assertFalse(second["store"])
+        self.assertEqual(second["type"], "response.create")
+        self.assertEqual(second["prompt_cache_key"], self.scope)
+        self.assertNotIn("previous_response_id", second)
+        self.assertNotIn("stream", second)
+        self.assertEqual(second["input"][:1], first["input"][:1])
+        self.assertNotIn("read_file", json.dumps(second))
+        self.assertIn("remember", json.dumps(second))
+        self.assertEqual(response.usage.prompt_tokens_details.cached_tokens, 1700)
+
+    async def test_isolation_expiry_and_concurrent_request(self):
+        pool = self.provider.sockets
+        self.connect.side_effect = lambda *a, **k: FakeSocket()
+        pool.CAPACITY = 2
+        key = (auth.SOL, self.scope, "test")
+        async with pool.acquire(*key) as (first, reused):
+            self.assertFalse(reused)
+            async with pool.acquire(*key) as concurrent:
+                self.assertIsNone(concurrent)
+        for new_key in [(auth.SOL, "b" * 64, "test"), (auth.ASTRA, self.scope, "test"),
+                        (auth.ASTRA, self.scope, "renewed")]:
+            async with pool.acquire(*new_key) as (other, reused):
+                self.assertFalse(reused)
+                self.assertIsNot(first, other)
+        await asyncio.sleep(0)
+        self.assertEqual(first.state, bridge.State.CLOSED)
+        self.assertEqual(len(pool.idle), 2)
+        with patch.object(bridge.time, "time", return_value=time.time() + 700):
+            async with pool.acquire(*new_key) as (_, reused):
+                self.assertFalse(reused)
+        self.assertEqual(other.state, bridge.State.CLOSED)
+
+    async def test_stale_socket_after_sleep_is_replaced_before_sending(self):
+        stale = FakeSocket(ws_answer())
+        stale.ping = AsyncMock(side_effect=TimeoutError())
+        fresh = FakeSocket(ws_answer())
+        self.connect.side_effect = [stale, fresh]
+        await self.call()
+        with patch.object(bridge.time, "time", return_value=time.time() + 90):
+            await self.call()
+        stale.ping.assert_awaited_once()
+        self.assertEqual(stale.state, bridge.State.CLOSED)
+        self.assertEqual([len(s.requests) for s in (stale, fresh)], [1, 1])
+
+    async def test_astra_tool_call_round_trip_and_output_limit(self):
+        output = dict(type="function_call", namespace=bridge.NAMESPACE, name="demo",
+                      call_id="abc", arguments='{"id":7}')
+        event = ws_answer(model=auth.ASTRA)
+        event["response"]["output"] = [output]
+        ws = self.connect.return_value = FakeSocket(event, ws_answer(1700, auth.ASTRA), event)
+        options = dict(prompt_cache_key=self.scope, tools=[dict(type="function",
+                       function=dict(name="demo", parameters={"type": "object"}))])
+        first = await self.provider.acompletion(auth.ASTRA, self.messages, options)
+        self.assertEqual(first.choices[0].finish_reason, "tool_calls")
+        self.messages.extend([first.choices[0].message.model_dump(exclude_none=True),
+                              dict(role="tool", tool_call_id="abc", content="result")])
+        second = await self.provider.acompletion(auth.ASTRA, self.messages, options)
+        self.assertEqual(second.choices[0].message.content, "ok")
+        self.assertEqual(ws.requests[1]["input"][:-2], ws.requests[0]["input"])
+        self.assertEqual(ws.requests[1]["input"][-1]["call_id"], "abc")
+        limited = await self.provider.acompletion(auth.ASTRA, self.messages, dict(options, max_completion_tokens=2))
+        self.assertEqual(limited.choices[0].finish_reason, "length")
+        self.assertFalse(limited.choices[0].message.tool_calls)
+
+    async def test_http_only_if_no_generation_was_submitted(self):
+        self.connect.side_effect = OSError("handshake unavailable")
+        for enabled in ("false", "true"):
+            client = httpx.AsyncClient(transport=httpx.MockTransport(
+                lambda req: httpx.Response(200, text=event("response.completed", response=ws_answer()["response"]))))
+            with patch.dict(os.environ, CONTEXT_CACHE_WEBSOCKET=enabled), \
+                    patch.object(bridge.httpx, "AsyncClient", return_value=client):
+                self.assertEqual((await self.call()).choices[0].message.content, "ok")
+        self.connect.assert_awaited_once()
+
+    async def test_incomplete_or_wrong_model_never_replayed(self):
+        for events in [[], [dict(type="response.incomplete")], [ws_answer(model=auth.ASTRA)]]:
+            ws = self.connect.return_value = FakeSocket(*events)
+            with patch.object(bridge.httpx, "AsyncClient") as http, self.assertRaises(litellm.APIError):
+                await self.call()
+            http.assert_not_called()
+            self.assertEqual(len(ws.requests), 1)
+            self.assertEqual(ws.state, bridge.State.CLOSED)
+            self.assertFalse(self.provider.sockets.idle)
+            self.assertFalse(self.provider.sockets.busy)
 
 
 class SessionTest(unittest.TestCase):

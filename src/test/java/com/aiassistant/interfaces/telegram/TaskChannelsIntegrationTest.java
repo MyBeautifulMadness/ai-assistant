@@ -376,7 +376,11 @@ class TaskChannelsIntegrationTest {
             gateway.replies.addAll(List.of(answer("OK-A"), chat(200, readOnly)));
             var report = cacheProbe(root, gateway.baseUrl());
             assertThat(gateway.calls).hasSize(2);
+            var keys = gateway.calls.stream().map(call -> call.body().path("prompt_cache_key").asText()).toList();
+            assertThat(keys.getFirst()).matches("[0-9a-f]{64}");
+            assertThat(keys.getLast()).isEqualTo(keys.getFirst());
             assertThat(report.last().cacheWriteTokens()).isNull();
+            assertThat(report.last().getCacheStatus()).isEqualTo(ContextReport.CacheStatus.HIT);
             assertThat(report.totals().cacheWriteReportedCalls()).isOne();
             assertThat(report.totals().cacheCostCalls()).isOne();
             assertThat(report.totals().cacheSavingsUsd()).isEqualByComparingTo("0.000085");
@@ -388,9 +392,14 @@ class TaskChannelsIntegrationTest {
     @Test
     @EnabledIfEnvironmentVariable(named = "RUN_SOL_CACHE_TEST", matches = "true")
     void liveSolCacheProbe(@TempDir Path root) throws Exception {
-        var report = cacheProbe(root, "http://127.0.0.1:4000");
+        int port = Integer.parseInt(System.getenv().getOrDefault("SOL_CACHE_TEST_PORT", "4000"));
+        assertThat(port).isBetween(1, 65535);
+        var report = cacheProbe(root, "http://127.0.0.1:" + port);
         assertThat(report.totals().measuredCalls()).isEqualTo(2);
         assertThat(report.totals().cacheReportedCalls()).isEqualTo(2);
+        assertThat(report.last().cachedTokens())
+                .as("Second Sol request must actually reuse input. Zero means no measured hit in this pair, not a transport failure")
+                .isPositive();
     }
 
     private ContextReport cacheProbe(Path root, String baseUrl) throws Exception {
@@ -410,6 +419,7 @@ class TaskChannelsIntegrationTest {
                 sample.append("Unit ").append(i).append(" hp=").append(100 + i).append(" atk=").append(i % 20).append('\n');
             }
             var prompts = List.of(sample.toString(), "Label: remember. Do not call tools. Reply only OK-B.");
+            List<Message> prefix = List.of();
             for (int turn = 0; turn < prompts.size(); turn++) {
                 var prompt = prompts.get(turn);
                 var task = app.getBean(TaskService.class).submit(owner, new SubmitTaskRequest(
@@ -420,6 +430,10 @@ class TaskChannelsIntegrationTest {
                 var tools = app.getBean(ToolRegistry.class).definitions(context);
                 var prepared = manager.prepare(new ContextRequest("assistant-chat", tools, 65536, 1024), context);
                 assertThat(prepared.getMessages()).extracting(Message::getContent).contains(sample.toString());
+                if (turn == 0) prefix = prepared.getMessages();
+                else assertThat(json.writeValueAsBytes(prepared.getMessages().subList(0, prefix.size())))
+                        .as("All messages through the first user turn must match exactly")
+                        .isEqualTo(json.writeValueAsBytes(prefix));
                 assertThat(prepared.breakdown().selection().sent()).contains(turn == 0 ? "read_file" : "remember")
                         .doesNotContain(turn == 0 ? "remember" : "read_file");
                 var response = app.getBean(LlmClient.class).chat(new ChatRequest("assistant-chat",
@@ -433,7 +447,7 @@ class TaskChannelsIntegrationTest {
                 assertThat(report.last().model()).isEqualTo("GPT-6.2 Sol");
                 assertThat(response.getFinishReason()).isEqualTo(FinishReason.STOP);
                 manager.append(response.getMessage(), 1, context);
-                if (turn == 0 && baseUrl.equals("http://127.0.0.1:4000")) Thread.sleep(2000);
+                if (turn == 0 && "true".equals(System.getenv("RUN_SOL_CACHE_TEST"))) Thread.sleep(2000);
             }
             return reports.report(owner, dialog.getNumber());
         }
@@ -458,6 +472,7 @@ class TaskChannelsIntegrationTest {
             var initial = api.request(dialog + "/context", null, null, true).body();
             assertThat(initial.path("text").asText()).contains("из кэша 0", "0 из 100 входных токенов (0%)");
             assertThat(initial.at("/last/cacheWriteTokens").asInt()).isEqualTo(20);
+            assertThat(initial.at("/last/cacheStatus").asText()).isEqualTo("WRITE_ONLY");
             assertThat(initial.at("/totals/cacheHitCalls").asInt()).isZero();
             assertThat(initial.at("/totals/cacheSavingsUsd").decimalValue()).isNegative();
             assertThat(initial.path("text").asText()).contains("доп. расход");
@@ -480,6 +495,7 @@ class TaskChannelsIntegrationTest {
             assertThat(report.at("/totals/cacheCostCalls").asInt()).isEqualTo(2);
             assertThat(report.at("/totals/cacheWriteTokens").asInt()).isEqualTo(40);
             assertThat(report.at("/last/cacheWriteTokens").isNull()).isTrue();
+            assertThat(report.at("/last/cacheStatus").asText()).isEqualTo("UNKNOWN");
             assertThat(report.at("/last/model").asText()).isEqualTo("GPT-6.3 Astra");
             assertThat(report.at("/last/inputTokens").isNull()).isTrue();
             var estimate = report.at("/last/estimate");

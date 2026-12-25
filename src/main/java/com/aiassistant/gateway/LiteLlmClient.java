@@ -36,10 +36,13 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
@@ -232,6 +235,7 @@ public class LiteLlmClient implements LlmClient {
             try (var hold = reserve(alias, body, context, purpose)) {
                 if (hold.reason() != null) {
                     if (hold.sol()) body.put("model", PlanRouting.SOL_ALIAS);
+                    body.put("prompt_cache_key", cacheKey(context, hold.model()));
                     var identity = json.createObjectNode().put("role", "system").put("content",
                             "The actual model serving this call is " + (hold.sol() ? "GPT-6.2 Sol." : "GPT-6.3 Astra."));
                     body.withArray("messages").insert(0, identity);
@@ -301,6 +305,16 @@ public class LiteLlmClient implements LlmClient {
             }
         }
         return budget.reserve(context, primary, purpose != null, output, body.path("input").size());
+    }
+
+    // Both channels and successive tasks share a conversation. Keep raw IDs out of provider requests.
+    static String cacheKey(ExecutionContext context, String model) {
+        String scope = context.getOwnerId() + ":" + context.getWorkspaceId() + ":" + context.getConversationId() + ":" + model;
+        try {
+            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(scope.getBytes(StandardCharsets.UTF_8)));
+        } catch (NoSuchAlgorithmException impossible) {
+            throw new IllegalStateException(impossible);
+        }
     }
 
     private JsonNode exchange(String path, ObjectNode body, ExecutionContext context, TaskTelemetry.Operation operation,

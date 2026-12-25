@@ -11,8 +11,18 @@ import java.util.Locale;
 
 /** One report for the HTTP API, CLI and Telegram. All numbers refer to past calls, never a new prompt. */
 public record ContextReport(long number, String zone, LastCall last, Totals totals) {
+    public enum CacheStatus { HIT, WRITE_ONLY, ZERO, PARTIAL, UNKNOWN }
+
     public record LastCall(Instant startedAt, String model, Long inputTokens, Long outputTokens, Long cachedTokens,
-                           Long cacheWriteTokens, ContextBreakdown estimate) {}
+                           Long cacheWriteTokens, ContextBreakdown estimate) {
+        /** A read is the only evidence of reuse. Do not infer backend support from an all-zero response. */
+        public CacheStatus getCacheStatus() {
+            if (cachedTokens != null && cachedTokens > 0) return CacheStatus.HIT;
+            if (cachedTokens == null && cacheWriteTokens == null) return CacheStatus.UNKNOWN;
+            if (cachedTokens == null || cacheWriteTokens == null) return CacheStatus.PARTIAL;
+            return cacheWriteTokens > 0 ? CacheStatus.WRITE_ONLY : CacheStatus.ZERO;
+        }
+    }
 
     public record Totals(long calls, long measuredCalls, long inputTokens, long outputTokens,
                          long compactionCalls, long cacheReportedCalls, long cacheInputTokens, long cachedTokens,
@@ -39,7 +49,19 @@ public record ContextReport(long number, String zone, LastCall last, Totals tota
                 text.append("\nПо данным модели · вход ").append(n(last.inputTokens()));
                 if (last.cachedTokens() != null) text.append(" (из кэша ").append(n(last.cachedTokens())).append(")");
                 text.append(" · выход ").append(n(last.outputTokens()));
-                if (last.cacheWriteTokens() != null) text.append("\nЗаписано в кэш · ").append(n(last.cacheWriteTokens()));
+                switch (last.getCacheStatus()) {
+                    case HIT -> {
+                        text.append("\nКэш · есть попадание");
+                        if (last.cacheWriteTokens() != null) text.append(" · запись ").append(n(last.cacheWriteTokens()));
+                    }
+                    case WRITE_ONLY -> text.append("\nКэш · записано ").append(n(last.cacheWriteTokens()))
+                            .append(" токенов, попадания нет");
+                    case ZERO -> text.append("\nКэш · по данным шлюза прочитано 0, записано 0");
+                    case PARTIAL -> text.append(last.cachedTokens() == null
+                            ? "\nКэш · чтение неизвестно · запись " + n(last.cacheWriteTokens())
+                            : "\nКэш · попадания нет, запись неизвестна");
+                    case UNKNOWN -> text.append("\nКэш · шлюз не передал счётчики");
+                }
             }
             if (last.estimate() != null) {
                 appendEstimate(text, last.estimate());
