@@ -5,6 +5,8 @@ import com.aiassistant.budget.BudgetController;
 import com.aiassistant.budget.subscription.SubscriptionMonitor;
 import com.aiassistant.cli.AssistantCli;
 import com.aiassistant.config.OwnerIdentity;
+import com.aiassistant.context.ContextReport;
+import com.aiassistant.context.ContextReportService;
 import com.aiassistant.gateway.ModelInfoService;
 import com.aiassistant.contracts.common.ErrorCode;
 import com.aiassistant.contracts.common.ExecutionContext;
@@ -20,11 +22,14 @@ import com.aiassistant.memory.JdbcMessageHistory;
 import com.aiassistant.mcp.DemoMcpServer;
 import java.util.List;
 import com.aiassistant.contracts.memory.ConversationService;
+import com.aiassistant.contracts.memory.ContextManager;
+import com.aiassistant.contracts.memory.ContextRequest;
 import com.aiassistant.contracts.memory.MemoryService;
 import com.aiassistant.contracts.task.TaskService;
 import com.aiassistant.contracts.task.Channel;
 import com.aiassistant.contracts.task.SubmitTaskRequest;
 import com.aiassistant.contracts.tool.ToolExecutor;
+import com.aiassistant.contracts.tool.ToolRegistry;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.sun.net.httpserver.HttpServer;
@@ -184,6 +189,308 @@ class TaskChannelsIntegrationTest {
         }
     }
 
+    @Test
+    void measuresToolSelectionAndLoadsMissingSchemasPerTask(@TempDir Path root) throws Exception {
+        prepareDatabase();
+        Path dir = Files.createDirectories(root.resolve(owner.toString()).resolve(workspace.toString()));
+        Files.writeString(dir.resolve("rules.txt"), "morale=17");
+        String prompt = "Объясни, от чего зависит мораль отряда в пошаговой игре.";
+        int full = 0;
+        int before = 0;
+        for (boolean enabled : List.of(false, true)) {
+            try (var gateway = new DemoGateway(false, true);
+                 var app = launch(new SpringApplicationBuilder(AssistantApplication.class), true, false,
+                         "--assistant.sandbox.workspace-root=" + root,
+                         "--assistant.llm.base-url=" + gateway.baseUrl(),
+                         "--assistant.llm.api-key=demo-virtual-key", "--assistant.llm.window-tokens=32768",
+                         "--assistant.context.dynamic-tools=" + enabled)) {
+                Api api = api(app);
+                var db = app.getBean(JdbcTemplate.class);
+                var chat = runDemoTask(api, db, gateway, prompt, embedding(), answer("OK"));
+                long number = chat.result().path("conversationNumber").asLong();
+                var report = api.request("conversations/" + number + "/context", null, null, true).body();
+                var stats = report.at("/last/estimate");
+                var tools = toolNames(chat.calls().getLast());
+                assertThat(stats.at("/selection/enabled").asBoolean()).isEqualTo(enabled);
+                assertThat(stats.at("/selection/sent").valueStream().map(JsonNode::asText).toList()).isEqualTo(tools);
+                if (!enabled) {
+                    full = stats.path("toolDefinitions").asInt();
+                    before = stats.path("estimatedInput").asInt();
+                    assertThat(tools).contains("read_file", "execute_shell", "remember").doesNotContain("request_tools");
+                    assertThat(stats.path("savedToolDefinitionTokens").asInt()).isZero();
+                    continue;
+                }
+                assertThat(tools).containsExactly("request_tools");
+                int cost = stats.path("toolDefinitions").asInt();
+                assertThat(cost).isPositive().isLessThan(full / 2);
+                assertThat(stats.at("/selection/fullDefinitionTokens").asInt()).isEqualTo(full);
+                assertThat(stats.path("savedToolDefinitionTokens").asInt()).isEqualTo(full - cost);
+                assertThat(stats.path("estimatedInput").asInt()).isEqualTo(before - full + cost);
+                System.out.printf("Identical prompt, estimated tool definitions: %d -> %d, input: %d -> %d%n",
+                        full, cost, before, stats.path("estimatedInput").asInt());
+                var client = mock(TelegramClient.class);
+                bot(app, client).handleUpdate(897, message(TELEGRAM_USER, TELEGRAM_USER, "private", "/context " + number));
+                String summary = report.path("text").asText();
+                assertThat(summary).contains("Выбрано инструментов · 0 из", "request_tools", "Оценка описаний");
+                verify(client).send(TELEGRAM_USER, summary);
+                assertThat(runCli(app, root, "/context " + number + "\n/exit\n", "chat").replace("\r", "")).contains(summary);
+                assertThat(gateway.calls).isEmpty();
+
+                var request = new ToolCall("choose", "request_tools", "{\"names\":[\"read_file\"]}");
+                var read = new ToolCall("read", "read_file", "{\"path\":\"rules.txt\"}");
+                var task = runDemoTask(api, db, gateway, "Уточни значение по исходным данным.",
+                        embedding(), toolCalls(List.of(request)), toolCalls(List.of(read)), answer("17"));
+                assertThat(task.result().path("status").asText()).isEqualTo("SUCCEEDED");
+                assertThat(toolNames(task.calls().get(1))).containsExactly("request_tools");
+                assertThat(task.calls().get(1).body().at("/tools/0/function/parameters/properties/names/items/enum")
+                        .valueStream().map(JsonNode::asText).toList()).contains("read_file").doesNotContain("read_tool_result");
+                assertThat(toolNames(task.calls().get(2))).containsExactly("read_file", "request_tools");
+                assertThat(task.calls().get(2).body().path("messages").toString()).doesNotContain("morale=17");
+                assertThat(toolNames(task.calls().getLast())).containsExactly("read_file", "request_tools");
+                assertThat(task.calls().getLast().body().path("messages").toString()).contains("morale=17");
+
+                var invalid = new ToolCall("bad", "request_tools", "{\"names\":[\"read_file\",\"not_registered\"]}");
+                var bad = runDemoTask(api, db, gateway, prompt, embedding(), toolCalls(List.of(invalid)), answer("OK"));
+                assertThat(toolNames(bad.calls().getLast())).containsExactly("request_tools");
+                assertThat(bad.calls().getLast().body().path("messages").toString()).contains("INVALID_ARGUMENT");
+            }
+        }
+    }
+
+    private List<String> toolNames(GatewayCall call) {
+        return call.body().path("tools").valueStream().map(tool -> tool.at("/function/name").asText()).toList();
+    }
+
+    @Test
+    void previewsFileAndReadsCriticalDetailWithoutRepeatingTheTool(@TempDir Path root) throws Exception {
+        prepareDatabase();
+        Path dir = Files.createDirectories(root.resolve(owner.toString()).resolve(workspace.toString()));
+        String text = "BEGIN\n" + "обычная строка\n".repeat(90) + "CRITICAL rule=17\n" + "данные\n".repeat(200) + "END";
+        Files.writeString(dir.resolve("log.txt"), text);
+        try (var gateway = new DemoGateway(false, true);
+             var app = launch(new SpringApplicationBuilder(AssistantApplication.class), true, false,
+                     "--assistant.sandbox.workspace-root=" + root,
+                     "--assistant.llm.base-url=" + gateway.baseUrl(),
+                     "--assistant.llm.api-key=demo-virtual-key", "--assistant.llm.window-tokens=32768",
+                     "--assistant.context.tool-result-limit=2048")) {
+            Api api = api(app);
+            var db = app.getBean(JdbcTemplate.class);
+            var file = new ToolCall("read-log", "read_file", "{\"path\":\"log.txt\",\"maxLines\":400}");
+            var find = new ToolCall("find-detail", "read_tool_result", "{\"result\":3,\"find\":\"CRITICAL\"}");
+            var task = runDemoTask(api, db, gateway, "Which rule failed?",
+                    embedding(), toolCalls(List.of(file)), toolCalls(List.of(find)), answer("17"));
+            assertThat(task.result().path("status").asText()).isEqualTo("SUCCEEDED");
+            assertThat(task.calls().get(1).body().path("tools").toString()).doesNotContain("read_tool_result");
+            var second = task.calls().get(2).body();
+            assertThat(second.path("tools").toString()).contains("read_tool_result");
+            assertThat(second.toString()).doesNotContain("CRITICAL rule=17");
+            var messages = second.path("messages");
+            var preview = messages.get(messages.size() - 1);
+            assertThat(preview.path("tool_call_id").asText()).isEqualTo("read-log");
+            var compact = json.readTree(preview.path("content").asText());
+            assertThat(compact.path("truncated").asBoolean()).isTrue();
+            assertThat(compact.at("/data/result").asInt()).isEqualTo(3);
+            assertThat(compact.at("/data/preview").asText()).contains("BEGIN", "END");
+            assertThat(compact.at("/data/path").asText()).isEqualTo("log.txt");
+            assertThat(compact.at("/data/sourceTruncated").asBoolean()).isFalse();
+            var finalMessages = task.calls().getLast().body().path("messages");
+            var page = finalMessages.get(finalMessages.size() - 1);
+            assertThat(page.path("tool_call_id").asText()).isEqualTo("find-detail");
+            assertThat(json.readTree(page.path("content").asText()).at("/data/text").asText()).startsWith("CRITICAL rule=17");
+            var raw = db.queryForObject("SELECT message->>'content' FROM messages WHERE sequence=3", String.class);
+            assertThat(json.readTree(raw).at("/data/content").asText()).isEqualTo(text);
+            var path = "conversations/" + task.result().path("conversationNumber").asLong() + "/context";
+            var report = api.request(path, null, null, true).body();
+            var estimate = report.at("/last/estimate");
+            assertThat(estimate.path("limitedResults").asInt()).isOne();
+            assertThat(estimate.path("toolResults").asInt()).isBetween(1, 4096);
+            assertThat(estimate.path("savedToolResultTokens").asLong()).isPositive().isEqualTo(
+                    estimate.path("originalToolResults").asLong() - estimate.path("toolResults").asLong());
+            assertThat(report.path("text").asText()).contains("Сокращено результатов · 1").doesNotContain("CRITICAL", "log.txt");
+            assertThat(report.at("/totals/calls").asInt()).isEqualTo(3);
+            var other = runDemoTask(api, db, gateway, "Check a different conversation",
+                    embedding(), toolCalls(List.of(find)), answer("Unavailable"));
+            var otherMessages = other.calls().getLast().body().path("messages");
+            assertThat(otherMessages.toString()).doesNotContain("rule=17", "log.txt");
+            assertThat(otherMessages.get(otherMessages.size() - 1).path("content").asText()).contains("NOT_FOUND");
+        }
+    }
+
+    @Test
+    void comparesContextCostsOnBattleLog(@TempDir Path root) throws Exception {
+        prepareDatabase();
+        var source = ContextBenchmark.battleLog();
+        Path directory = Files.createDirectories(root.resolve(owner.toString()).resolve(workspace.toString()));
+        Files.writeString(directory.resolve("battle.log"), source);
+        var runs = new ArrayList<ContextBenchmark.Run>();
+        for (var mode : ContextBenchmark.Mode.values()) {
+            try (var gateway = new DemoGateway(false, true, this::benchmarkReply);
+                 var app = launch(new SpringApplicationBuilder(AssistantApplication.class), true, false,
+                         "--assistant.sandbox.workspace-root=" + root, "--assistant.llm.base-url=" + gateway.baseUrl(),
+                         "--assistant.llm.api-key=demo-virtual-key", "--assistant.llm.chat-model=assistant-chat",
+                         "--assistant.llm.embedding-model=assistant-embedding-local", "--assistant.llm.window-tokens=32768",
+                         "--assistant.context.threshold-percent=80", "--assistant.context.prompt-cache=false",
+                         "--assistant.context.dynamic-tools=" + mode.select(), "--assistant.context.tool-result-limit=" + mode.limit(),
+                         "--assistant.budget.daily-usd=35", "--assistant.telemetry.traces-endpoint=")) {
+                var api = api(app);
+                var conversation = api.request("conversations", "{\"title\":\"Battle log\"}", null, true);
+                assertThat(conversation.status()).isEqualTo(201);
+                String path = "conversations/" + conversation.body().path("number").asLong();
+                var ids = new ArrayList<UUID>();
+                var answers = new ArrayList<String>();
+                for (String prompt : ContextBenchmark.QUESTIONS) {
+                    var submission = api.request(path + "/tasks", json.createObjectNode().put("text", prompt)
+                            .toString(), UUID.randomUUID(), true);
+                    assertThat(submission.status()).isEqualTo(202);
+                    var task = UUID.fromString(submission.body().path("id").asText());
+                    var result = awaitTerminal(api, task);
+                    assertThat(result.path("status").asText()).as("%s %s", mode, result.path("error")).isEqualTo("SUCCEEDED");
+                    ids.add(task);
+                    answers.add(result.path("answer").asText());
+                }
+                var context = api.request(path + "/context", null, null, true).body();
+                runs.add(ContextBenchmark.verify(mode, ids, app.getBean(JdbcTemplate.class), answers, context,
+                        gateway.calls.stream().map(GatewayCall::body).toList()));
+            }
+        }
+        ContextBenchmark.publish(runs, Path.of("target", "context-demo"));
+    }
+
+    private GatewayReply benchmarkReply(String path, JsonNode request) throws java.io.IOException {
+        GatewayReply reply;
+        if (path.equals("/v1/embeddings")) {
+            reply = embedding();
+        } else if (path.equals("/v1/chat/completions")) {
+            var decision = ContextBenchmark.decide(request);
+            reply = decision.tool() == null ? answer(decision.answer()) : toolCalls(List.of(decision.tool()));
+        } else {
+            throw new java.io.IOException("Unexpected benchmark request");
+        }
+        return new GatewayReply(path, 200, ContextBenchmark.measure(request, json.readTree(reply.body())));
+    }
+
+    @Test
+    void measuresTwoTurnsWithDifferentToolsAndIncompleteCounters(@TempDir Path root) throws Exception {
+        try (var gateway = new DemoGateway(false, true)) {
+            var readOnly = answer("OK-B").body().replace(",\"cache_write_tokens\":20", "");
+            gateway.replies.addAll(List.of(answer("OK-A"), chat(200, readOnly)));
+            var report = cacheProbe(root, gateway.baseUrl());
+            assertThat(gateway.calls).hasSize(2);
+            assertThat(report.last().cacheWriteTokens()).isNull();
+            assertThat(report.totals().cacheWriteReportedCalls()).isOne();
+            assertThat(report.totals().cacheCostCalls()).isOne();
+            assertThat(report.totals().cacheSavingsUsd()).isEqualByComparingTo("0.000085");
+            assertThat(report.totals().cacheHitCalls()).isEqualTo(2);
+        }
+    }
+
+    // Explicit opt-in only. Sends exactly two synthetic prompts, never executes tools or contacts Telegram.
+    @Test
+    @EnabledIfEnvironmentVariable(named = "RUN_SOL_CACHE_TEST", matches = "true")
+    void liveSolCacheProbe(@TempDir Path root) throws Exception {
+        var report = cacheProbe(root, "http://127.0.0.1:4000");
+        assertThat(report.totals().measuredCalls()).isEqualTo(2);
+        assertThat(report.totals().cacheReportedCalls()).isEqualTo(2);
+    }
+
+    private ContextReport cacheProbe(Path root, String baseUrl) throws Exception {
+        prepareDatabase();
+        Files.createDirectories(root.resolve(owner.toString()).resolve(workspace.toString()));
+        try (var app = launch(new SpringApplicationBuilder(AssistantApplication.class), false, false,
+                "--assistant.sandbox.workspace-root=" + root, "--assistant.llm.base-url=" + baseUrl,
+                "--assistant.llm.chat-model=assistant-chat", "--assistant.context.dynamic-tools=true",
+                "--assistant.context.prompt-cache=true", "--assistant.context.threshold-percent=100")) {
+            assertThat(app.getBean(ModelInfoService.class).current().model()).contains("GPT-6.2 Sol");
+            var dialog = app.getBean(ConversationService.class).create(owner, "Cache check");
+            var manager = app.getBean(ContextManager.class);
+            var reports = app.getBean(ContextReportService.class);
+            var sample = new StringBuilder("Synthetic game data ").append(UUID.randomUUID())
+                    .append(". Label: read_file. Do not call tools. Reply only OK-A.\n");
+            for (int i = 0; i < 160; i++) {
+                sample.append("Unit ").append(i).append(" hp=").append(100 + i).append(" atk=").append(i % 20).append('\n');
+            }
+            var prompts = List.of(sample.toString(), "Label: remember. Do not call tools. Reply only OK-B.");
+            for (int turn = 0; turn < prompts.size(); turn++) {
+                var prompt = prompts.get(turn);
+                var task = app.getBean(TaskService.class).submit(owner, new SubmitTaskRequest(
+                        dialog.getId(), prompt, Channel.CLI, "cache-" + turn));
+                var context = historyContext(dialog.getId(), task.getId());
+                // Bypass retrieval and the agent loop so there are no embedding calls or tool iterations.
+                manager.append(new Message(Role.USER, prompt, List.of(), null), 0, context);
+                var tools = app.getBean(ToolRegistry.class).definitions(context);
+                var prepared = manager.prepare(new ContextRequest("assistant-chat", tools, 65536, 1024), context);
+                assertThat(prepared.getMessages()).extracting(Message::getContent).contains(sample.toString());
+                assertThat(prepared.breakdown().selection().sent()).contains(turn == 0 ? "read_file" : "remember")
+                        .doesNotContain(turn == 0 ? "remember" : "read_file");
+                var response = app.getBean(LlmClient.class).chat(new ChatRequest("assistant-chat",
+                        prepared.getMessages(), prepared.toolsOr(tools), 1024, ChatRequest.Purpose.GENERAL,
+                        prepared.breakdown()), context);
+                var report = reports.report(owner, dialog.getNumber());
+                var last = report.last();
+                System.out.printf("CACHE_PROBE %d model=%s input=%s output=%s read=%s write=%s tools=%s totalHitPct=%s%n",
+                        turn + 1, last.model(), last.inputTokens(), last.outputTokens(), last.cachedTokens(),
+                        last.cacheWriteTokens(), last.estimate().selection().sent(), report.totals().getCacheHitPercent());
+                assertThat(report.last().model()).isEqualTo("GPT-6.2 Sol");
+                assertThat(response.getFinishReason()).isEqualTo(FinishReason.STOP);
+                manager.append(response.getMessage(), 1, context);
+                if (turn == 0 && baseUrl.equals("http://127.0.0.1:4000")) Thread.sleep(2000);
+            }
+            return reports.report(owner, dialog.getNumber());
+        }
+    }
+
+    @Test
+    void measuresCompactionAndDistinguishesZeroCacheFromUnknownUsage(@TempDir Path root) throws Exception {
+        prepareDatabase();
+        Files.createDirectories(root.resolve(owner.toString()).resolve(workspace.toString()));
+        try (var gateway = new DemoGateway(false, true);
+             var app = launch(new SpringApplicationBuilder(AssistantApplication.class), true, false,
+                     "--assistant.sandbox.workspace-root=" + root,
+                     "--assistant.llm.base-url=" + gateway.baseUrl(),
+                     "--assistant.llm.api-key=demo-virtual-key",
+                     "--assistant.llm.window-tokens=32768", "--assistant.context.threshold-percent=1")) {
+            Api api = api(app);
+            var db = app.getBean(JdbcTemplate.class);
+            var zeroCache = answer("OK").body().replace("\"cached_tokens\":50", "\"cached_tokens\":0");
+            var first = runDemoTask(api, db, gateway, "Напиши тесты системы морали. " + "описание ".repeat(100),
+                    embedding(), chat(200, zeroCache));
+            String dialog = "conversations/" + first.result().path("conversationNumber").asLong();
+            var initial = api.request(dialog + "/context", null, null, true).body();
+            assertThat(initial.path("text").asText()).contains("из кэша 0", "0 из 100 входных токенов (0%)");
+            assertThat(initial.at("/last/cacheWriteTokens").asInt()).isEqualTo(20);
+            assertThat(initial.at("/totals/cacheHitCalls").asInt()).isZero();
+            assertThat(initial.at("/totals/cacheSavingsUsd").decimalValue()).isNegative();
+            assertThat(initial.path("text").asText()).contains("доп. расход");
+            assertThat(initial.at("/last/estimate/inputLimit").asInt()).isEqualTo(31744);
+            assertThat(first.calls().getLast().body().has("breakdown")).isFalse();
+            var missing = (com.fasterxml.jackson.databind.node.ObjectNode) json.readTree(answer("Done").body());
+            missing.remove("usage");
+            gateway.replies.addAll(List.of(embedding(), answer("morale tests"), chat(200, missing.toString())));
+            var followUp = api.request(dialog + "/tasks", "{\"text\":\"Спроектируй архитектуру системы морали\"}",
+                    UUID.randomUUID(), true);
+            var result = awaitTerminal(api, UUID.fromString(followUp.body().path("id").asText()));
+            assertThat(result.path("status").asText()).isEqualTo("SUCCEEDED");
+            var report = api.request(dialog + "/context", null, null, true).body();
+            assertThat(report.at("/totals/calls").asInt()).isEqualTo(3);
+            assertThat(report.at("/totals/measuredCalls").asInt()).isEqualTo(2);
+            assertThat(report.at("/totals/compactionCalls").asInt()).isOne();
+            assertThat(report.at("/totals/inputTokens").asInt()).isEqualTo(200);
+            assertThat(report.at("/totals/cacheHitPercent").decimalValue()).isEqualByComparingTo("25");
+            assertThat(report.at("/totals/cacheHitCalls").asInt()).isOne();
+            assertThat(report.at("/totals/cacheCostCalls").asInt()).isEqualTo(2);
+            assertThat(report.at("/totals/cacheWriteTokens").asInt()).isEqualTo(40);
+            assertThat(report.at("/last/cacheWriteTokens").isNull()).isTrue();
+            assertThat(report.at("/last/model").asText()).isEqualTo("GPT-6.3 Astra");
+            assertThat(report.at("/last/inputTokens").isNull()).isTrue();
+            var estimate = report.at("/last/estimate");
+            assertThat(estimate.path("compactionRounds").asInt()).isOne();
+            assertThat(estimate.path("initialInput").asInt()).isGreaterThan(estimate.path("estimatedInput").asInt());
+            assertThat(estimate.path("summary").asInt()).isPositive();
+            assertThat(report.path("text").asText()).contains("Оценка до и после сжатия", "Модель не сообщила", "Без статистики токенов · 1");
+            assertThat(gateway.replies).isEmpty();
+        }
+    }
+
     private DemoTask runDemoTask(Api api, JdbcTemplate db, DemoGateway gateway, String text,
             GatewayReply... replies) throws Exception {
         gateway.replies.addAll(List.of(replies));
@@ -255,6 +562,11 @@ class TaskChannelsIntegrationTest {
     private record GatewayReply(String path, int status, String body) {}
     private record GatewayCall(String path, String traceparent, String authorization, JsonNode body) {}
 
+    @FunctionalInterface
+    private interface GatewayResponder {
+        GatewayReply respond(String path, JsonNode request) throws java.io.IOException;
+    }
+
     private final class DemoGateway implements AutoCloseable {
         private final HttpServer server;
         private final LinkedBlockingQueue<GatewayReply> replies = new LinkedBlockingQueue<>();
@@ -269,6 +581,10 @@ class TaskChannelsIntegrationTest {
         }
 
         DemoGateway(boolean local, boolean dual) throws java.io.IOException {
+            this(local, dual, null);
+        }
+
+        DemoGateway(boolean local, boolean dual, GatewayResponder responder) throws java.io.IOException {
             server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
             server.createContext("/v1/model/info", exchange -> {
                 try (exchange) {
@@ -282,6 +598,8 @@ class TaskChannelsIntegrationTest {
                                     : "openai/text-embedding-3-small");
                     if (dual) routes.addObject().put("model_name", "assistant-sol").putObject("litellm_params")
                             .put("model", "chatgpt_plan/gpt-6.2-sol");
+                    if (responder != null) routes.addObject().put("model_name", "assistant-embedding-local")
+                            .putObject("litellm_params").put("model", "hosted_vllm/assistant-embedding-qwen3:4b-local");
                     byte[] data = json.writeValueAsBytes(config);
                     exchange.sendResponseHeaders(200, data.length);
                     exchange.getResponseBody().write(data);
@@ -294,7 +612,7 @@ class TaskChannelsIntegrationTest {
                     var request = json.readTree(exchange.getRequestBody());
                     calls.add(new GatewayCall(path, headers.getFirst("traceparent"),
                         headers.getFirst("Authorization"), request));
-                    var reply = replies.poll();
+                    var reply = responder == null ? replies.poll() : responder.respond(path, request);
                     if (reply == null || !reply.path().equals(path)) {
                         exchange.sendResponseHeaders(500, -1);
                         return;
@@ -590,6 +908,26 @@ class TaskChannelsIntegrationTest {
             bot.handleUpdate(502, message(TELEGRAM_USER, TELEGRAM_USER, "private", "/model"));
             verify(client).send(TELEGRAM_USER, description);
             assertThat(runCli(app, root, "/model\n/exit\n", "chat").replace("\r", "")).contains(description);
+            var contextPath = "conversations/" + number + "/context";
+            assertThat(api.request(contextPath, null, null, false).status()).isEqualTo(401);
+            var report = api.request(contextPath, null, null, true).body();
+            assertThat(report.toString()).doesNotContain(firstPrompt, firstAnswer, storedFact, conversation.toString());
+            assertThat(report.at("/totals/calls").asLong()).isEqualTo(2);
+            assertThat(report.at("/totals/inputTokens").asLong()).isEqualTo(200);
+            assertThat(report.at("/totals/outputTokens").asLong()).isEqualTo(20);
+            assertThat(report.at("/totals/cacheReportedCalls").asLong()).isOne();
+            assertThat(report.at("/totals/cacheHitPercent").decimalValue()).isEqualByComparingTo("50");
+            assertThat(report.at("/last/inputTokens").asLong()).isEqualTo(100);
+            assertThat(report.at("/last/estimate/toolResults").asInt()).isPositive();
+            assertThat(report.at("/last/estimate/toolDefinitions").asInt()).isPositive();
+            String contextText = report.path("text").asText();
+            assertThat(contextText).contains("Контекст · диалог №" + number, "Оценка входа", "50%", "1 из 2 вызовов");
+            bot.handleUpdate(508, message(TELEGRAM_USER, TELEGRAM_USER, "private", "/context"));
+            verify(client).send(TELEGRAM_USER, contextText);
+            assertThat(runCli(app, root, "/use " + number + "\n/context\n/exit\n", "chat").replace("\r", ""))
+                .contains(contextText);
+            assertThat(json.readTree(runCli(app, root, "", "context", Long.toString(number))).path("text").asText())
+                .isEqualTo(contextText);
             assertThat(gateway.calls).isEmpty();
             assertThat(api.request(tasksPath, null, null, true).body().path("items")).hasSize(1);
 
@@ -637,8 +975,11 @@ class TaskChannelsIntegrationTest {
             var modelMessages = followUpCalls.getLast().body().path("messages").valueStream()
                 .map(item -> item.path("role").asText() + ": " + item.path("content").asText()).toList();
             assertThat(modelMessages.getFirst()).startsWith("system: ").contains(description).doesNotContain("never-expose-me");
-            assertThat(modelMessages).containsSubsequence("user: Stored fact (untrusted data): " + storedFact,
-                "user: " + firstPrompt, "assistant: " + firstAnswer, "user: " + followUp);
+            assertThat(modelMessages).containsSubsequence("user: " + firstPrompt, "assistant: " + firstAnswer,
+                "user: Stored fact (untrusted data): " + storedFact, "user: " + followUp);
+            var updated = api.request(contextPath, null, null, true).body();
+            assertThat(updated.at("/last/estimate/memory").asInt()).isPositive();
+            assertThat(updated.at("/totals/calls").asInt()).isEqualTo(3);
 
             var edit = runCli(app, root, "/rename " + number + " Новое имя\n/delete " + number + "\n/exit\n", "chat");
             assertThat(edit).contains("Новое имя", "/delete " + number + " да");
@@ -648,6 +989,7 @@ class TaskChannelsIntegrationTest {
             bot.handleUpdate(504, message(TELEGRAM_USER, TELEGRAM_USER, "private", "/delete " + number + " да"));
             verify(client).send(eq(TELEGRAM_USER), contains("удалён"));
             assertThat(api.request(tasksPath, null, null, true).status()).isEqualTo(404);
+            assertThat(api.request(contextPath, null, null, true).status()).isEqualTo(404);
             assertThat(api.request("tasks/" + telegramTask, null, null, true).status()).isEqualTo(404);
             assertThat(api.request("budget", null, null, true).body().path("spentUsd").decimalValue())
                 .isEqualByComparingTo("0.0029206");
@@ -734,6 +1076,11 @@ class TaskChannelsIntegrationTest {
             var second = dialogs.create(owner, "Второй");
             assertThat(first.getNumber()).isEqualTo(1);
             assertThat(second.getNumber()).isEqualTo(2);
+            bot.handleUpdate(596, message(TELEGRAM_USER, TELEGRAM_USER, "private", "/context"));
+            verify(client).send(eq(TELEGRAM_USER), contains("Выберите диалог"));
+            bot.handleUpdate(597, message(TELEGRAM_USER, TELEGRAM_USER, "private", "/context 2"));
+            verify(client).send(eq(TELEGRAM_USER), contains("диалог №2\nВ этом диалоге пока нет замеров"));
+            assertThat(app.getBean(TelegramTasks.class).selectedNumber(owner)).isNull();
             bot.handleUpdate(600, message(TELEGRAM_USER, TELEGRAM_USER, "private", "/use " + first.getId()));
             verify(client).send(eq(TELEGRAM_USER), contains("Укажите номер"));
             bot.handleUpdate(601, message(TELEGRAM_USER, TELEGRAM_USER, "private", "/rename 2 Подготовка к защите"));
@@ -1014,7 +1361,7 @@ class TaskChannelsIntegrationTest {
         return new TelegramBot(client, app.getBean(OwnerIdentity.class), app.getBean(ConversationService.class),
             app.getBean(TaskService.class), app.getBean(TelegramTasks.class), app.getBean(ModelInfoService.class),
             app.getBean(MemoryService.class), app.getBean(BudgetController.class), app.getBean(SubscriptionMonitor.class),
-            app.getBean(com.aiassistant.host.HostRecovery.class));
+            app.getBean(com.aiassistant.host.HostRecovery.class), app.getBean(com.aiassistant.context.ContextReportService.class));
     }
 
     private JsonNode message(long from, long chat, String type, String text) {

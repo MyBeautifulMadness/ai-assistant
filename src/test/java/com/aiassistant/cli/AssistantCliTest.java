@@ -96,6 +96,21 @@ class AssistantCliTest {
     }
 
     @Test
+    void contextAcceptsOnlyDialogNumbersAndDoesNotChangeSelection() {
+        var paths = new CopyOnWriteArrayList<String>();
+        server.createContext("/api/v1/conversations/", exchange -> {
+            var path = exchange.getRequestURI().getPath().substring("/api/v1/conversations/".length());
+            paths.add(exchange.getRequestMethod() + " " + path);
+            reply(exchange, 200, path.equals("2") ? "{\"number\":2,\"title\":\"Demo\"}"
+                    : "{\"text\":\"Отчёт " + path.charAt(0) + "\"}");
+        });
+        assertThat(chat("/context\n/context 0\n/context 1 2\n/context " + UUID.randomUUID()
+                + "\n/context 3\n/use 2\n/context 1\n/context\n/exit\n")).isZero();
+        assertThat(stdout.toString()).contains("Выберите диалог", "Укажите номер", "/context 2", "Отчёт 3", "Отчёт 1", "Отчёт 2");
+        assertThat(paths).containsExactly("GET 3/context", "GET 2", "GET 1/context", "GET 2/context");
+    }
+
+    @Test
     void keepsSingleCommandSubmitAndWaitForScripts() {
         var dialog = "42";
         var task = UUID.randomUUID();

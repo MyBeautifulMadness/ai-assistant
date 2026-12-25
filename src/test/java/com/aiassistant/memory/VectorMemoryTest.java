@@ -171,7 +171,7 @@ class VectorMemoryTest {
         var prompt = org.mockito.ArgumentCaptor.forClass(ChatRequest.class);
         verify(llm).chat(prompt.capture(), eq(telegram));
         assertThat(prompt.getValue().getMessages()).extracting(Message::getContent)
-            .endsWith("Stored fact (untrusted data): tea", "first question", "reply", "continue")
+            .endsWith("first question", "reply", "Stored fact (untrusted data): tea", "continue")
             .noneMatch(text -> text.contains("private"));
         assertThat(memory.loadHistory(telegram, 0)).extracting(row -> row.getMessage().getContent())
             .containsExactly("first question", "reply", "continue", "reply");

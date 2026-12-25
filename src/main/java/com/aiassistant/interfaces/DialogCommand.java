@@ -13,8 +13,8 @@ public record DialogCommand(long number, String title, boolean confirmed) {
             throw new IllegalArgumentException("Укажите номер диалога из /conversations.");
         }
         return switch (command) {
-            case "/use" -> {
-                if (!rest.isEmpty()) throw new IllegalArgumentException("Пример: /use 2");
+            case "/use", "/context" -> {
+                if (!rest.isEmpty()) throw new IllegalArgumentException("Пример: " + command + " 2");
                 yield new DialogCommand(number, "", false);
             }
             case "/rename" -> {
@@ -24,6 +24,13 @@ public record DialogCommand(long number, String title, boolean confirmed) {
             case "/delete" -> new DialogCommand(number, "", rest.equalsIgnoreCase("да"));
             default -> throw new IllegalArgumentException("Неизвестная команда.");
         };
+    }
+
+    public static long contextNumber(String arg, Long selected) {
+        if (!arg.isBlank()) return parse("/context", arg).number();
+        if (selected == null) throw new IllegalArgumentException(
+            "Выберите диалог через /use или укажите его номер в команде /context 2.");
+        return selected;
     }
 
     public String confirmation(String name) {

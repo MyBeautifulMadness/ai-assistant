@@ -1,10 +1,20 @@
-param(
+﻿param(
     [string]$Maven = 'mvn',
     [switch]$VerifyChannels,
-    [switch]$VerifyMemory
+    [switch]$VerifyMemory,
+    [switch]$CompareContext
 )
 
 $ErrorActionPreference = 'Stop'
+if ($CompareContext) {
+    [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+    if ($VerifyChannels -or $VerifyMemory) { throw 'Run -CompareContext separately.' }
+    if ($Maven -eq 'mvn' -and !(Get-Command mvn -ErrorAction SilentlyContinue)) {
+        $Maven = Get-ChildItem "$env:ProgramFiles\JetBrains\*\plugins\maven*\lib\maven3\bin\mvn.cmd" -ErrorAction SilentlyContinue |
+            Sort-Object FullName | Select-Object -First 1 -ExpandProperty FullName
+        if (!$Maven) { throw 'Install Maven or use -Maven <path to mvn.cmd>.' }
+    }
+}
 Get-Command docker, $Maven -ErrorAction Stop | Out-Null
 $container = 'assistant-demo-' + [guid]::NewGuid().ToString('N')
 $dbPassword = [guid]::NewGuid().ToString('N')
@@ -52,7 +62,33 @@ try {
         $env:C_VECTOR_TEST_DB_PASSWORD = $dbPassword
     }
 
-    if ($VerifyChannels) {
+    if ($CompareContext) {
+        $reportDir = New-Item -Force -ItemType Directory -Path 'target\context-demo'
+        $log = Join-Path $reportDir.FullName 'test.log'
+        $start = [DateTime]::UtcNow
+        Write-Host 'Лабораторная № 2 · Четыре режима, временная база и локальный тестовый шлюз'
+        $test = 'ContextBenchmarkTest,TaskChannelsIntegrationTest#comparesContextCostsOnBattleLog'
+        & $Maven -B -ntp -l $log "-Dtest=$test" test
+        if ($LASTEXITCODE -ne 0) {
+            Get-Content -LiteralPath $log -Encoding UTF8 -Tail 30
+            throw "Context demo failed. See $log"
+        }
+        $path = Join-Path $reportDir.FullName 'report.json'
+        if (!(Test-Path -LiteralPath $path) -or (Get-Item -LiteralPath $path).LastWriteTimeUtc -lt $start) {
+            throw "No fresh report. See $log"
+        }
+        $report = Get-Content -LiteralPath $path -Raw -Encoding UTF8 | ConvertFrom-Json
+        $names = @{BASE='Без оптимизаций'; SELECT='Отбор инструментов'; LIMIT='Лимит вывода'; BOTH='Оба механизма'}
+        $report.runs | Select-Object @{N='Режим';E={$names[$_.mode]}}, @{N='Вызовы';E={$_.steps.Count}},
+            @{N='Вход';E={$_.input}}, @{N='Выход';E={$_.output}}, @{N='Всего';E={$_.total}},
+            @{N='USD';E={$_.usd.ToString('F6')}} | Format-Table -AutoSize
+        Write-Host 'Ответы совпали во всех режимах'
+        $report.runs[0].answers | ForEach-Object { Write-Host "  $_" }
+        Write-Host "Экономия токенов чата · $($report.savedTokens) ($($report.tokenPercent)%)"
+        Write-Host "По тарифу Sol · экономия USD $($report.savedUsd) ($($report.costPercent)%)"
+        Write-Host "Локальный подсчёт o200k_base. Обращений к подписке нет."
+        Write-Host "Открыть отчёт · $(Join-Path $reportDir.FullName 'report.html')"
+    } elseif ($VerifyChannels) {
         & $Maven -B verify
     } elseif ($VerifyMemory) {
         $tests = 'DefaultContextManagerTest,JdbcMessageHistoryTest,VectorMemoryTest,StdioMcpClientTest,TaskChannelsIntegrationTest#runsQueuedTaskThroughProductionAgentWithNativeAndMcpTools'

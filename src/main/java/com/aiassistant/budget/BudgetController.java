@@ -8,6 +8,7 @@ import com.aiassistant.contracts.common.ErrorInfo;
 import com.aiassistant.contracts.common.ExecutionContext;
 import com.aiassistant.contracts.llm.TokenUsage;
 import com.aiassistant.contracts.llm.ChatRequest.Purpose;
+import com.aiassistant.contracts.memory.ContextBreakdown;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -231,6 +232,10 @@ public class BudgetController {
         private final String reason;
         private final BigDecimal estimated;
         private boolean finished;
+        private Purpose purpose;
+        private ContextBreakdown breakdown;
+        private boolean cacheReadReported;
+        private boolean cacheWriteReported;
 
         private Hold(UUID id, ModelTariff tariff, BigDecimal maximum, String reason, BigDecimal estimated) {
             this.id = id;
@@ -247,6 +252,13 @@ public class BudgetController {
 
         public BigDecimal maximum() {
             return maximum;
+        }
+
+        public void recordChat(Purpose purpose, ContextBreakdown breakdown, boolean cacheReadReported, boolean cacheWriteReported) {
+            this.purpose = purpose;
+            this.breakdown = breakdown;
+            this.cacheReadReported = cacheReadReported;
+            this.cacheWriteReported = cacheWriteReported;
         }
 
         public BigDecimal settle(TokenUsage usage) {
@@ -276,6 +288,32 @@ public class BudgetController {
                         usage == null ? null : usage.getInputTokens(), usage == null ? null : usage.getCachedTokens(),
                         usage == null ? null : usage.getCacheWriteTokens(), usage == null ? null : usage.getOutputTokens(), id);
                 if (rows != 1) throw new IllegalStateException("Reservation already finalized or missing");
+                if (purpose == null) return;
+                // Compare at the original rate, including any write premium. Never guess a missing counter.
+                BigDecimal savings = usage != null && cacheReadReported && cacheWriteReported
+                        ? tariff.cost(new TokenUsage(usage.getInputTokens(), usage.getOutputTokens())).subtract(cost)
+                        : null;
+                if (breakdown == null) {
+                    db.update("""
+                            INSERT INTO context_measurements (call_id, purpose, cache_read_reported, cache_write_reported, cache_savings_usd)
+                            VALUES (?, ?, ?, ?, ?)
+                            """, id, purpose.name(), cacheReadReported, cacheWriteReported, savings);
+                } else {
+                    var b = breakdown;
+                    var selection = b.selection();
+                    db.update("""
+                            INSERT INTO context_measurements (call_id, purpose, cache_read_reported, window_tokens,
+                                reserved_output_tokens, threshold_percent, instructions, tool_definitions,
+                                history, tool_results, memory, summary, framing, compaction_rounds, initial_input,
+                                limited_results, original_tool_results, dynamic_tools, available_tools,
+                                sent_tools, full_definition_tokens, cache_write_reported, cache_savings_usd)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """, id, purpose.name(), cacheReadReported, b.windowTokens(), b.reservedOutputTokens(),
+                            b.thresholdPercent(), b.instructions(), b.toolDefinitions(), b.history(), b.toolResults(),
+                            b.memory(), b.summary(), b.framing(), b.compactionRounds(), b.initialInput(),
+                            b.limitedResults(), b.originalToolResults(), selection.enabled(), selection.available(),
+                            String.join(",", selection.sent()), selection.fullDefinitionTokens(), cacheWriteReported, savings);
+                }
             });
             finished = true;
         }

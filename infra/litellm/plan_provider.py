@@ -1,6 +1,7 @@
 """LiteLLM provider for the assistant's non-streaming Chat Completions contract."""
 import asyncio
 import json
+import os
 
 import httpx
 import litellm
@@ -10,10 +11,13 @@ from plan_auth import API, ASTRA, SOL, SignInRequired, access_token
 NAMESPACE = "assistant_tools"
 
 
-def request_body(messages, tools, model=ASTRA):
+def request_body(messages, tools, model=ASTRA, *, optimize=None):
     if model not in (ASTRA, SOL):
         fail(None, 400)
+    if optimize is None:
+        optimize = os.getenv("CONTEXT_PROMPT_CACHE", "true").lower() == "true"
     items = []
+    after_user = None
     for msg in messages:
         role = msg["role"]
         if msg.get("content") is not None and not isinstance(msg["content"], str):
@@ -24,6 +28,8 @@ def request_body(messages, tools, model=ASTRA):
             continue
         if msg.get("content") is not None:
             items.append(dict(role="developer" if role == "system" else role, content=msg["content"]))
+            if role == "user":
+                after_user = len(items)
         for call in msg.get("tool_calls") or []:
             function = call["function"]
             items.append(dict(type="function_call", namespace=NAMESPACE, call_id=call["id"],
@@ -33,8 +39,18 @@ def request_body(messages, tools, model=ASTRA):
         functions = [dict(type="function", name=f["name"], description=f.get("description", ""),
                           parameters=f["parameters"], strict=False)
                      for f in (tool["function"] for tool in tools)]
-        body["tools"] = [dict(type="namespace", name=NAMESPACE,
-                              description="Local AI Assistant tools", tools=functions)]
+        namespace = dict(type="namespace", name=NAMESPACE,
+                         description="Local AI Assistant tools", tools=functions)
+        if optimize and after_user is not None:
+            # Keep changing schemas out of the global prefix. Place them at the same
+            # boundary for all iterations of this turn, before its tool-call groups.
+            functions.sort(key=lambda tool: tool["name"])
+            for function in functions:
+                # Normalize object key order, without reordering schema arrays.
+                function["parameters"] = json.loads(json.dumps(function["parameters"], sort_keys=True))
+            items.insert(after_user, dict(type="additional_tools", role="developer", tools=[namespace]))
+        else:
+            body["tools"] = [namespace]
     # Keep the short-context budget envelope independent of prompt estimates.
     # Bound the final text-only Responses payload, including tools and their schemas.
     if len(items) > 512 or len(tools or []) > 128 or len(json.dumps(

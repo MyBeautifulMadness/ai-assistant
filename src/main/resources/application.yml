@@ -57,6 +57,10 @@ assistant:
     window-tokens: ${CONTEXT_WINDOW_TOKENS:16384}
     reserved-output-tokens: 1024
     max-iterations: 20
+  context:
+    tool-result-limit: ${CONTEXT_TOOL_RESULT_LIMIT:4096}
+    dynamic-tools: ${CONTEXT_DYNAMIC_TOOLS:true}
+    prompt-cache: ${CONTEXT_PROMPT_CACHE:true}
   task:
     deadline: 5m
     worker:

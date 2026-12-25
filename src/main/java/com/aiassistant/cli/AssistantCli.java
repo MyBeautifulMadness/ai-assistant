@@ -108,6 +108,11 @@ public final class AssistantCli implements Callable<Integer> {
         return print(request("model", null, null));
     }
 
+    @Command(name = "context", description = "Show the last input breakdown and token usage for a conversation.")
+    int context(@Parameters(paramLabel = "NUMBER") long number) throws IOException, InterruptedException {
+        return print(request("conversations/" + number + "/context", null, null));
+    }
+
     @Command(name = "budget", description = "Show today's budget and reservations in API-equivalent USD.")
     int budget() throws IOException, InterruptedException {
         return print(request("budget", null, null));

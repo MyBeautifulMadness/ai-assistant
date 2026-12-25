@@ -31,6 +31,12 @@ class GatewayTest(unittest.IsolatedAsyncioTestCase):
         details = bridge.completion(response, 100).model_dump()["usage"]["prompt_tokens_details"]
         self.assertEqual(details["cached_tokens"], 20)
         self.assertEqual(details["cache_write_tokens"], 12)
+        response["usage"]["input_tokens_details"] = {"cached_tokens": 0}
+        details = bridge.completion(response, 100).model_dump()["usage"]["prompt_tokens_details"]
+        self.assertEqual(details["cached_tokens"], 0)
+        self.assertIsNone(details.get("cache_write_tokens"))
+        response["usage"].pop("input_tokens_details")
+        self.assertFalse(bridge.completion(response, 100).model_dump()["usage"].get("prompt_tokens_details"))
 
     async def test_native_tool_loop_through_litellm(self):
         for model in (auth.ASTRA, auth.SOL):
@@ -69,16 +75,44 @@ class GatewayTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(first["store"])
         self.assertNotIn("max_output_tokens", first)
         self.assertEqual(first["input"][0]["role"], "developer")
-        self.assertEqual(first["tools"][0]["tools"][0]["name"], "lookup_demo")
+        self.assertNotIn("tools", first)
+        addition = first["input"][-1]
+        self.assertEqual(addition["type"], "additional_tools")
+        self.assertEqual(addition["role"], "developer")
+        self.assertEqual(addition["tools"][0]["name"], bridge.NAMESPACE)
+        self.assertEqual(addition["tools"][0]["tools"][0]["name"], "lookup_demo")
         messages.extend([result.choices[0].message.model_dump(exclude_none=True),
                          dict(role="tool", tool_call_id="call_7", content="OK-427")])
         client = httpx.AsyncClient(transport=httpx.MockTransport(upstream))
         with patch.object(bridge, "access_token", return_value="fake-test-token"), \
                 patch.object(bridge.httpx, "AsyncClient", return_value=client):
             result = await litellm.acompletion(messages=messages, **params)
+        self.assertEqual(requests[1]["input"][:-2], first["input"])
         self.assertEqual(requests[1]["input"][-2]["call_id"], "call_7")
         self.assertEqual(requests[1]["input"][-1]["type"], "function_call_output")
         self.assertEqual(result.choices[0].message.content, "OK-427")
+
+    def test_dynamic_tools_leave_the_prior_user_prefix_unchanged(self):
+        def schema(name):
+            return dict(type="function", function=dict(name=name,
+                        parameters=dict(type="object", properties={"z": {"type": "integer"}, "a": {"type": "string"}})))
+        past = [dict(role="system", content="Stable"), dict(role="user", content="First question")]
+        current = past + [dict(role="assistant", content="First answer"), dict(role="user", content="Next")]
+        tools = [schema("read_file"), schema("execute_shell")]
+        for model in (auth.ASTRA, auth.SOL):
+            first = bridge.request_body(past, tools, model, optimize=True)
+            reordered = bridge.request_body(past, list(reversed(tools)), model, optimize=True)
+            self.assertEqual(json.dumps(first), json.dumps(reordered))
+            second = bridge.request_body(current, [schema("remember")], model, optimize=True)
+            self.assertEqual(first["input"][:-1], second["input"][:len(past)])
+            self.assertEqual(second["input"][-1]["tools"][0]["tools"][0]["name"], "remember")
+            self.assertEqual(second["input"][-2]["content"], "Next")
+            self.assertNotIn("prompt_cache_retention", second)
+            self.assertNotIn("previous_response_id", second)
+            old = bridge.request_body(past, tools, model, optimize=False)
+            self.assertIn("tools", old)
+            self.assertEqual(first["input"][:-1], old["input"])
+            self.assertNotIn("tools", bridge.request_body(past, [], model))
 
     async def test_bounded_text_route_rejects_bad_inputs_before_login(self):
         with patch.object(bridge, "access_token") as token:

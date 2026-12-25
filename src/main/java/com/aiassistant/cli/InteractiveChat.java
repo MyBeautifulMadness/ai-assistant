@@ -39,6 +39,7 @@ final class InteractiveChat {
         /memory [страница] Показать общую память
         /forget номер      Удалить факт с подтверждением
         /model             Показать модель, способ подключения и эмбеддинги
+        /context [номер]   Состав последнего запроса и расход токенов за диалог
         /budget            Расходы, резерв владельца и темп фоновой работы
         /limits            Остаток подписки Codex на 5 часов и неделю
         /host              Состояние сервисов после сна
@@ -95,6 +96,7 @@ final class InteractiveChat {
         switch (parts[0]) {
             case "/start", "/help" -> out.println(HELP);
             case "/model" -> out.println(api.request("model", null, null).path("text").asText("Нет данных о модели."));
+            case "/context" -> context(arg);
             case "/budget" -> out.println(api.request("budget", null, null).path("text").asText("Нет данных о бюджете."));
             case "/limits" -> out.println(api.request("limits", null, null).path("text").asText("Нет данных о лимитах."));
             case "/host" -> out.println(api.request("host", null, null).path("text").asText("Нет данных о сервере."));
@@ -112,6 +114,19 @@ final class InteractiveChat {
             }
             default -> out.println("Неизвестная команда. Введите /help.");
         }
+    }
+
+    private void context(String arg) throws IOException, InterruptedException {
+        long number;
+        try {
+            number = DialogCommand.contextNumber(arg, selected);
+        } catch (IllegalArgumentException invalid) {
+            throw new CliFailure(invalid.getMessage());
+        }
+        String path = "conversations/" + number + "/context";
+        var report = selected != null && number == selected
+                ? selectedRequest(path, null, null) : api.request(path, null, null);
+        out.println(report.path("text").asText("Нет данных о контексте."));
     }
 
     private void memoryCommand(String command, String arg) throws IOException, InterruptedException {

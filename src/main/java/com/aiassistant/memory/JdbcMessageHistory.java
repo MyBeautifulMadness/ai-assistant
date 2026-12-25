@@ -106,6 +106,18 @@ public class JdbcMessageHistory {
             """, mapper, context.getOwnerId(), context.getConversationId(), afterSequence);
     }
 
+    public String toolOutput(ExecutionContext context, long sequence) {
+        return db.queryForList("""
+                SELECT m.message->>'content'
+                FROM messages m JOIN conversations c ON c.id = m.conversation_id AND c.owner_id = m.owner_id
+                JOIN tasks t ON t.conversation_id = c.id AND t.owner_id = c.owner_id
+                WHERE t.id = ? AND c.id = ? AND c.workspace_id = ? AND c.owner_id = ?
+                    AND c.deleted_at IS NULL AND m.role = 'TOOL' AND m.sequence = ?
+                """, String.class, context.getTaskId(), context.getConversationId(), context.getWorkspaceId(),
+                context.getOwnerId(), sequence).stream().findFirst()
+                .orElseThrow(() -> error(ErrorCode.NOT_FOUND, "Tool result not found in this conversation"));
+    }
+
     public java.util.Optional<ContextSummary> loadSummary(ExecutionContext context) {
         conversationSequence(context, false);
         return db.query("""

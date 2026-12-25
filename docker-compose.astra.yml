@@ -12,6 +12,8 @@ services:
       - ./infra/litellm/plan_auth.py:/app/plan_auth.py:ro
       - chatgpt-session:/session
   litellm:
+    environment:
+      CONTEXT_PROMPT_CACHE: ${CONTEXT_PROMPT_CACHE:-true}
     volumes:
       - ./infra/litellm/config.astra.yaml:/app/config.yaml:ro
       - ./infra/litellm/plan_auth.py:/app/plan_auth.py:ro

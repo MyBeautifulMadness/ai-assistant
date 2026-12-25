@@ -113,7 +113,7 @@ public class LiteLlmClient implements LlmClient {
                         .set("parameters", tool.getParameters());
             }
         }
-        Reply reply = post("/v1/chat/completions", body, context, request.purpose());
+        Reply reply = post("/v1/chat/completions", body, context, request);
         JsonNode response = reply.body();
         JsonNode choices = response.path("choices");
         if (!choices.isArray() || choices.size() != 1) {
@@ -222,8 +222,9 @@ public class LiteLlmClient implements LlmClient {
 
     private record Reply(JsonNode body, TokenUsage usage) {}
 
-    private Reply post(String path, ObjectNode body, ExecutionContext context, ChatRequest.Purpose purpose) {
-        boolean chat = path.equals("/v1/chat/completions");
+    private Reply post(String path, ObjectNode body, ExecutionContext context, ChatRequest request) {
+        boolean chat = request != null;
+        var purpose = chat ? request.purpose() : null;
         try (var operation = telemetry.start(chat ? "llm.chat" : "llm.embed", SpanKind.CLIENT, context)) {
             String alias = body.path("model").asText();
             operation.field("workload", context.workload().name());
@@ -243,6 +244,24 @@ public class LiteLlmClient implements LlmClient {
                 var payload = exchange(path, body, context, operation, hold);
                 // Charge even if the answer later fails tool/format validation or the task expires.
                 var usage = usage(payload, chat);
+                if (chat) {
+                    var details = payload.at("/usage/prompt_tokens_details");
+                    boolean reported = details.path("cached_tokens").isIntegralNumber();
+                    boolean writeReported = details.path("cache_write_tokens").isIntegralNumber();
+                    var breakdown = request.breakdown();
+                    hold.recordChat(purpose, breakdown, reported, writeReported);
+                    operation.field("cache_read_reported", Boolean.toString(reported));
+                    operation.field("cache_write_reported", Boolean.toString(writeReported));
+                    if (breakdown != null) {
+                        operation.field("context_estimate", breakdown.estimatedInput());
+                        operation.field("context_input_limit", breakdown.inputLimit());
+                        operation.field("compaction_rounds", breakdown.compactionRounds());
+                        operation.field("tool_results_limited", breakdown.limitedResults());
+                        operation.field("tool_results_saved_estimate", breakdown.savedToolResultTokens());
+                        operation.field("tool_schemas_sent", breakdown.selection().sent().size());
+                        operation.field("tool_schemas_saved_estimate", breakdown.savedToolDefinitionTokens().longValue());
+                    }
+                }
                 if (usage != null) {
                     operation.field("budget_cost_usd", hold.settle(usage).toPlainString());
                     operation.field("input_tokens", usage.getInputTokens());

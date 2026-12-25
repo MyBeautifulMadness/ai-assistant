@@ -40,6 +40,13 @@ class DefaultContextManagerTest {
         var request = new ContextRequest("test", List.of(), 1750, 100);
         var prepared = manager.prepare(request, ctx);
         assertThat(prepared.isCompacted()).isTrue();
+        var estimate = prepared.breakdown();
+        assertThat(estimate.compactionRounds()).isOne();
+        assertThat(estimate.initialInput()).isGreaterThan(estimate.estimatedInput());
+        assertThat(estimate.inputLimit()).isEqualTo(1650);
+        assertThat(estimate.thresholdTokens()).isEqualTo(1320);
+        assertThat(estimate.summary()).isPositive();
+        assertThat(estimate.toolResults()).isZero();
         assertThat(prepared.getMessages()).endsWith(recent, current).doesNotContain(call, result);
         assertThat(prepared.getEstimatedInputTokens() + 100).isLessThanOrEqualTo(1750);
         var prompt = ArgumentCaptor.forClass(ChatRequest.class);
@@ -48,6 +55,36 @@ class DefaultContextManagerTest {
         assertThat(prompt.getValue().purpose()).isEqualTo(ChatRequest.Purpose.COMPACTION);
         assertThat(prompt.getValue().getMessages().getLast().getContent()).contains("toolCallId", "данные", "read");
         verify(history).saveSummary(argThat(s -> s.getThroughSequence() == 2 && s.getText().equals("short")), eq(ctx));
+    }
+
+    @Test
+    void comparesSameInputWithAndWithoutPreviewsIncludingRetrievalSchema() throws Exception {
+        var call = new Message(Role.ASSISTANT, null, List.of(new ToolCall("read-1", "read_file", "{}")), null);
+        var raw = json.createObjectNode().put("status", "SUCCESS").put("truncated", false);
+        raw.putObject("data").put("content", "BEGIN\n" + "x".repeat(12000) + "\nRESULT=17");
+        var tool = new Message(Role.TOOL, raw.toString(), List.of(), "read-1");
+        var question = message("What was the final result?");
+        var task = ctx.getTaskId();
+        when(history.loadHistory(ctx, 0)).thenReturn(List.of(row(task, 1, question), row(task, 2, call), row(task, 3, tool)));
+        var reader = new ReadToolResult(json, mock(com.aiassistant.memory.JdbcMessageHistory.class),
+                new ToolResultLimiter(json, 4096)).definition();
+        var window = new ContextRequest("test", List.of(reader), 32768, 1024);
+        var original = new DefaultContextManager(history, mock(InstructionProvider.class), llm, json,
+                80, 3, deadline -> "", new ToolResultLimiter(json, 0), true).prepare(window, ctx);
+        var limited = manager.prepare(window, ctx);
+        assertThat(original.getMessages()).endsWith(question, call, tool);
+        assertThat(original.toolsOr(List.of())).isEmpty();
+        assertThat(limited.toolsOr(List.of())).containsExactly(reader);
+        assertThat(limited.getMessages()).containsSubsequence(question, call);
+        assertThat(limited.getMessages().getLast().getToolCallId()).isEqualTo("read-1");
+        assertThat(limited.getMessages().getLast().getContent()).contains("BEGIN", "RESULT=17");
+        assertThat(limited.breakdown().originalToolResults()).isEqualTo(original.breakdown().toolResults());
+        assertThat(limited.breakdown().toolResults()).isLessThanOrEqualTo(4096);
+        assertThat(limited.getEstimatedInputTokens()).isLessThan(original.getEstimatedInputTokens() / 2);
+        System.out.printf("Same tool result, estimated input including tool schemas: %d -> %d, tool output: %d -> %d%n",
+                original.getEstimatedInputTokens(), limited.getEstimatedInputTokens(),
+                original.breakdown().toolResults(), limited.breakdown().toolResults());
+        verifyNoInteractions(llm);
     }
 
     @Test
@@ -86,7 +123,32 @@ class DefaultContextManagerTest {
     }
 
     @Test
-    void largeFactIsDroppedBeforeCompactionAndSmallFactSurvivesToolIterations() {
+    void changingFactsLeavePriorMessagesAndCompletedToolGroupsIntact() {
+        var oldQuestion = row(old, 1, message("previous request"));
+        var call = row(old, 2, new Message(Role.ASSISTANT, null, List.of(new ToolCall("one", "read", "{}")), null));
+        var result = row(old, 3, new Message(Role.TOOL, "{}", List.of(), "one"));
+        var current = row(ctx.getTaskId(), 4, message("drink?"));
+        when(history.loadHistory(ctx, 0)).thenReturn(List.of(oldQuestion, call, result, current));
+        var fact = new MemoryEntry(UUID.randomUUID(), ctx.getOwnerId(), old, old, "tea", Instant.now());
+        when(history.retrieve(any(), eq(ctx))).thenReturn(List.of(new MemoryHit(fact, 1)));
+        var window = new ContextRequest("test", List.of(), 8192, 1024);
+        var request = new com.aiassistant.contracts.agent.AgentRequest(ctx, "drink?");
+        var legacy = new DefaultContextManager(history, mock(InstructionProvider.class), llm, json,
+                80, 3, deadline -> "", new ToolResultLimiter(json, 4096), false);
+        manager.begin(request);
+        legacy.begin(request);
+        var optimized = manager.prepare(window, ctx);
+        var before = legacy.prepare(window, ctx);
+        assertThat(optimized.getMessages()).extracting(Message::getContent)
+                .endsWith("previous request", null, "{}", "Stored fact (untrusted data): tea", "drink?");
+        assertThat(before.getMessages()).extracting(Message::getContent)
+                .endsWith("Stored fact (untrusted data): tea", "previous request", null, "{}", "drink?");
+        assertThat(optimized.getEstimatedInputTokens()).isEqualTo(before.getEstimatedInputTokens());
+        verifyNoInteractions(llm);
+    }
+
+    @Test
+    void largeFactIsDroppedBeforeCompactionAndSmallFactSurvivesToolIterations() throws Exception {
         var oversized = new MemoryEntry(UUID.randomUUID(), ctx.getOwnerId(), old, old, "x".repeat(4000), Instant.now());
         var small = new MemoryEntry(UUID.randomUUID(), ctx.getOwnerId(), old, old, "tea", Instant.now());
         when(history.retrieve(any(), eq(ctx))).thenReturn(List.of(new MemoryHit(oversized, 1), new MemoryHit(small, 0.9)));
@@ -101,6 +163,14 @@ class DefaultContextManagerTest {
         when(history.loadHistory(ctx, 0)).thenReturn(List.of(question, call, result));
         var next = manager.prepare(window, ctx);
         assertThat(next.getMessages()).hasSize(5).endsWith(question.getMessage(), call.getMessage(), result.getMessage());
+        var estimate = next.breakdown();
+        assertThat(estimate.memory()).isEqualTo(json.writeValueAsBytes(message("Stored fact (untrusted data): tea")).length + 16);
+        assertThat(estimate.toolResults()).isEqualTo(json.writeValueAsBytes(result.getMessage()).length + 16);
+        assertThat(estimate.history()).isEqualTo(json.writeValueAsBytes(question.getMessage()).length
+                + json.writeValueAsBytes(call.getMessage()).length + 2 * 16 + 48);
+        assertThat(estimate.initialInput()).isEqualTo(next.getEstimatedInputTokens());
+        assertThat(estimate.compactionRounds()).isZero();
+        assertThat(estimate.summary()).isZero();
         assertThat(next.getEstimatedInputTokens() + 300).isLessThanOrEqualTo(2400);
         verify(history).retrieve(any(), eq(ctx));
         verifyNoInteractions(llm);

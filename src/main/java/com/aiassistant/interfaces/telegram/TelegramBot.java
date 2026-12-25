@@ -12,6 +12,7 @@ import com.aiassistant.contracts.task.TaskService;
 import com.aiassistant.contracts.task.TaskStatus;
 import com.aiassistant.contracts.task.TaskView;
 import com.aiassistant.gateway.ModelInfoService;
+import com.aiassistant.context.ContextReportService;
 import com.aiassistant.host.HostRecovery;
 import com.aiassistant.interfaces.DialogCommand;
 import com.aiassistant.interfaces.MemoryCommand;
@@ -37,6 +38,7 @@ class TelegramBot {
     private static final String HELP = """
         Отправьте сообщение или выберите команду.
         /model — показать модель, способ подключения и эмбеддинги
+        /context [номер] — состав последнего запроса и расход токенов за диалог
         /budget — расходы, резерв владельца и темп фоновой работы
         /limits — остаток подписки Codex на 5 часов и неделю
         /host — состояние сервисов после сна
@@ -62,6 +64,7 @@ class TelegramBot {
     private final BudgetController budget;
     private final SubscriptionMonitor subscription;
     private final HostRecovery host;
+    private final ContextReportService contextReports;
     private final UUID owner;
     private final long destination;
     private final Thread polling = Thread.ofVirtual().name("telegram-bot").unstarted(this::poll);
@@ -72,7 +75,8 @@ class TelegramBot {
 
     TelegramBot(TelegramClient client, OwnerIdentity identity, ConversationService conversations, TaskService tasks,
             TelegramTasks telegram, ModelInfoService models, MemoryService memory, BudgetController budget,
-            SubscriptionMonitor subscription, HostRecovery host) {
+            SubscriptionMonitor subscription, HostRecovery host, ContextReportService contextReports) {
+        this.contextReports = contextReports;
         this.host = host;
         this.subscription = subscription;
         this.budget = budget;
@@ -216,6 +220,7 @@ class TelegramBot {
         return switch (parts[0]) {
             case "/start", "/help" -> HELP;
             case "/model" -> models.current().getText();
+            case "/context" -> context(arg);
             case "/budget" -> budget.status().getText();
             case "/limits" -> subscription.current().getText();
             case "/host" -> host.status().getText();
@@ -227,6 +232,16 @@ class TelegramBot {
             case "/status" -> status(arg);
             default -> "Неизвестная команда. Введите /help.";
         };
+    }
+
+    private String context(String arg) {
+        long number;
+        try {
+            number = DialogCommand.contextNumber(arg, arg.isBlank() ? telegram.selectedNumber(owner) : null);
+        } catch (IllegalArgumentException invalid) {
+            return invalid.getMessage();
+        }
+        return contextReports.report(owner, number).getText();
     }
 
     private String memoryCommand(String command, String arg) {

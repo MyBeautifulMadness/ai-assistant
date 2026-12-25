@@ -16,6 +16,8 @@ import com.aiassistant.contracts.task.SubmitTaskRequest;
 import com.aiassistant.contracts.task.TaskService;
 import com.aiassistant.interfaces.api.dto.TaskResponse;
 import com.aiassistant.gateway.ModelInfoService;
+import com.aiassistant.context.ContextReport;
+import com.aiassistant.context.ContextReportService;
 import com.aiassistant.host.HostRecovery;
 import com.aiassistant.interfaces.api.dto.ConversationView;
 import com.aiassistant.interfaces.api.dto.CreateConversationBody;
@@ -48,10 +50,12 @@ class AssistantController {
     private final BudgetController budget;
     private final SubscriptionMonitor subscription;
     private final HostRecovery host;
+    private final ContextReportService contextReports;
 
     AssistantController(ConversationService conversations, TaskService tasks, ReminderService reminders,
             ModelInfoService models, MemoryService memory, BudgetController budget, SubscriptionMonitor subscription,
-            HostRecovery host) {
+            HostRecovery host, ContextReportService contextReports) {
+        this.contextReports = contextReports;
         this.host = host;
         this.subscription = subscription;
         this.budget = budget;
@@ -65,6 +69,11 @@ class AssistantController {
     @GetMapping("/model")
     ModelInfoService.Info model() {
         return models.current();
+    }
+
+    @GetMapping("/conversations/{number}/context")
+    ContextReport context(@AuthenticationPrincipal UUID owner, @PathVariable long number) {
+        return contextReports.report(owner, number);
     }
 
     @GetMapping("/budget")

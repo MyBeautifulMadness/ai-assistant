@@ -5,6 +5,7 @@ import com.fasterxml.jackson.annotation.JsonProperty;
 import java.util.List;
 import java.util.Objects;
 import com.aiassistant.contracts.tool.ToolDefinition;
+import com.aiassistant.contracts.memory.ContextBreakdown;
 
 public final class ChatRequest {
     public enum Purpose {
@@ -12,6 +13,7 @@ public final class ChatRequest {
     }
 
     private final Purpose purpose;
+    private final ContextBreakdown breakdown;
     private final String model;
     private final List<Message> messages;
     private final List<ToolDefinition> tools;
@@ -27,6 +29,12 @@ public final class ChatRequest {
 
     public ChatRequest(String model, List<Message> messages, List<ToolDefinition> tools, int maxOutputTokens,
             Purpose purpose) {
+        this(model, messages, tools, maxOutputTokens, purpose, null);
+    }
+
+    public ChatRequest(String model, List<Message> messages, List<ToolDefinition> tools, int maxOutputTokens,
+            Purpose purpose, ContextBreakdown breakdown) {
+        this.breakdown = breakdown;
         this.purpose = Objects.requireNonNull(purpose, "purpose");
         this.model = Objects.requireNonNull(model, "model");
         this.messages = List.copyOf(Objects.requireNonNull(messages, "messages"));
@@ -41,6 +49,10 @@ public final class ChatRequest {
 
     public Purpose purpose() {
         return purpose;
+    }
+
+    public ContextBreakdown breakdown() {
+        return breakdown;
     }
 
     public List<Message> getMessages() {

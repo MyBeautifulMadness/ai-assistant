@@ -89,8 +89,8 @@ public class DefaultAgent implements Agent {
             if (background && iteration > progress.iterations()) checkpoints.beforeChat(purpose);
             PreparedContext prepared = contextManager.prepare(contextRequest, execution);
             checkDeadline(execution);
-            ChatRequest chat = new ChatRequest(model, prepared.getMessages(), contextRequest.getTools(),
-                    reservedOutputTokens, purpose);
+            ChatRequest chat = new ChatRequest(model, prepared.getMessages(), prepared.toolsOr(contextRequest.getTools()),
+                    reservedOutputTokens, purpose, prepared.breakdown());
             ChatResponse response = llm.chat(chat, execution);
             checkDeadline(execution);
             validateResponse(response);
