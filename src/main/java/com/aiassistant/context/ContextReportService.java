@@ -74,7 +74,9 @@ public class ContextReportService {
                 rs.getInt("memory"), rs.getInt("summary"), rs.getInt("framing"), rs.getInt("compaction_rounds"),
                 rs.getLong("initial_input"), rs.getInt("limited_results"),
                 rs.getObject("original_tool_results") == null ? rs.getLong("tool_results") : rs.getLong("original_tool_results"),
-                selection);
+                selection, rs.getObject("jtokkit_input") == null ? null : new ContextBreakdown.Calibration(
+                        rs.getInt("calibration_permille"), rs.getInt("calibration_samples"), rs.getInt("margin_percent"),
+                        rs.getInt("offset_tokens"), rs.getString("calibration_profile")));
         String model = switch (rs.getString("model")) {
             case "chatgpt_plan/gpt-6.3-astra" -> "GPT-6.3 Astra";
             case "chatgpt_plan/gpt-6.2-sol" -> "GPT-6.2 Sol";

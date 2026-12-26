@@ -14,6 +14,15 @@ public final class PlanRouting {
         return ModelTariff.ASTRA.route().equals(primary) && ModelTariff.SOL.route().equals(secondary);
     }
 
+    public static String planningRoute(Purpose purpose, boolean background) {
+        // Only the budget lock can resolve background ANALYSIS. Avoid applying the wrong model's correction.
+        return background && purpose == Purpose.ANALYSIS ? "" : tariff(purpose, null).route();
+    }
+
+    public static String identity(boolean sol) {
+        return "The actual model serving this call is " + (sol ? "GPT-6.2 Sol." : "GPT-6.3 Astra.");
+    }
+
     static ModelTariff tariff(Purpose purpose, BudgetStatus background) {
         return switch (purpose) {
             case ARCHITECTURE, REVIEW, COMPLEX_LOGIC, DIAGNOSIS -> ModelTariff.ASTRA;

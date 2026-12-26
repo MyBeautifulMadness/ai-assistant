@@ -109,7 +109,7 @@ class JdbcMessageHistoryTest {
         });
         proxy.start();
         try {
-            tx.execute(s -> history.append(new Message(Role.ASSISTANT, "old fact ".repeat(100), List.of(), null), old, 3));
+            tx.execute(s -> history.append(new Message(Role.ASSISTANT, "old fact ".repeat(600), List.of(), null), old, 3));
             tx.execute(s -> history.append(new Message(Role.ASSISTANT, "latest answer", List.of(), null), old, 4));
             UUID task = UUID.randomUUID();
             db.update("""

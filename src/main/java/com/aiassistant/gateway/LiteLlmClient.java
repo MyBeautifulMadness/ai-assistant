@@ -2,6 +2,7 @@ package com.aiassistant.gateway;
 
 import com.aiassistant.budget.BudgetController;
 import com.aiassistant.budget.PlanRouting;
+import com.aiassistant.context.ChatTokens;
 import com.aiassistant.contracts.common.ContractException;
 import com.aiassistant.contracts.common.ErrorCode;
 import com.aiassistant.contracts.common.ErrorInfo;
@@ -232,12 +233,12 @@ public class LiteLlmClient implements LlmClient {
             String alias = body.path("model").asText();
             operation.field("workload", context.workload().name());
             if (purpose != null) operation.field("task_purpose", purpose.name());
-            try (var hold = reserve(alias, body, context, purpose)) {
+            try (var hold = reserve(alias, body, context, request)) {
                 if (hold.reason() != null) {
                     if (hold.sol()) body.put("model", PlanRouting.SOL_ALIAS);
                     body.put("prompt_cache_key", cacheKey(context, hold.model()));
                     var identity = json.createObjectNode().put("role", "system").put("content",
-                            "The actual model serving this call is " + (hold.sol() ? "GPT-6.2 Sol." : "GPT-6.3 Astra."));
+                            PlanRouting.identity(hold.sol()));
                     body.withArray("messages").insert(0, identity);
                     operation.field("model_route", hold.model());
                     operation.field("routing_reason", hold.reason());
@@ -258,6 +259,13 @@ public class LiteLlmClient implements LlmClient {
                     operation.field("cache_write_reported", Boolean.toString(writeReported));
                     if (breakdown != null) {
                         operation.field("context_estimate", breakdown.estimatedInput());
+                        operation.field("context_guarded_input", breakdown.guardedInput());
+                        if (breakdown.calibration() != null) {
+                            operation.field("context_jtokkit_input", breakdown.rawInput());
+                            operation.field("calibration_offset_tokens", breakdown.estimatedInput() - breakdown.rawInput());
+                            operation.field("context_margin_percent", breakdown.calibration().marginPercent());
+                            operation.field("calibration_samples", breakdown.calibration().samples());
+                        }
                         operation.field("context_input_limit", breakdown.inputLimit());
                         operation.field("compaction_rounds", breakdown.compactionRounds());
                         operation.field("tool_results_limited", breakdown.limitedResults());
@@ -286,7 +294,8 @@ public class LiteLlmClient implements LlmClient {
     }
 
     private BudgetController.Hold reserve(String alias, ObjectNode body, ExecutionContext context,
-            ChatRequest.Purpose purpose) {
+            ChatRequest request) {
+        var purpose = request == null ? null : request.purpose();
         Duration remaining = remainingTime(context);
         Duration timeout = remaining.compareTo(Duration.ofSeconds(2)) < 0 ? remaining : Duration.ofSeconds(2);
         var routes = deployments(timeout);
@@ -294,7 +303,11 @@ public class LiteLlmClient implements LlmClient {
         int output = body.path("max_completion_tokens").asInt();
         if (purpose != null && primary.startsWith("chatgpt_plan/")) {
             if (PlanRouting.supported(primary, ModelInfoService.route(routes, PlanRouting.SOL_ALIAS))) {
-                return budget.reservePlan(context, purpose, body.toString().getBytes(StandardCharsets.UTF_8).length, output);
+                int forecast = request.breakdown() != null ? request.breakdown().estimatedInput()
+                        : ChatTokens.framing(true) + ChatTokens.definitions(request.getTools(), true)
+                                + request.getMessages().stream().mapToInt(ChatTokens::message).sum();
+                return budget.reservePlan(context, purpose, body.toString().getBytes(StandardCharsets.UTF_8).length,
+                        output, forecast);
             }
             // Legacy single-model deployments remain supported. An ambiguous secondary alias must never
             // silently turn an intended Sol request into an expensive call to Astra.

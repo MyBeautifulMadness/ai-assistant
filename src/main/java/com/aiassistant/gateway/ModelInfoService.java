@@ -38,7 +38,7 @@ public final class ModelInfoService implements ModelIdentity {
     }
 
     public Info current() {
-        return resolve(TIMEOUT);
+        return resolve(gateway.deployments(TIMEOUT));
     }
 
     public boolean available() {
@@ -51,14 +51,20 @@ public final class ModelInfoService implements ModelIdentity {
 
     @Override
     public String instruction(Instant deadline) {
-        Duration remaining = Duration.between(Instant.now(), deadline);
-        Info info = resolve(remaining.compareTo(TIMEOUT) < 0 ? remaining : TIMEOUT);
-        return " You are AI Assistant. When asked about yourself, use the current gateway configuration below "
-            + "and the tools provided for this request. Do not guess missing details.\n" + info.getText();
+        return snapshot(deadline).instruction();
     }
 
-    private Info resolve(Duration timeout) {
-        var routes = gateway.deployments(timeout);
+    @Override
+    public Snapshot snapshot(Instant deadline) {
+        Duration remaining = Duration.between(Instant.now(), deadline);
+        var routes = gateway.deployments(remaining.compareTo(TIMEOUT) < 0 ? remaining : TIMEOUT);
+        String primary = route(routes, chat);
+        String instruction = " You are AI Assistant. When asked about yourself, use the current gateway configuration below "
+            + "and the tools provided for this request. Do not guess missing details.\n" + resolve(routes).getText();
+        return new Snapshot(instruction, primary, PlanRouting.supported(primary, route(routes, PlanRouting.SOL_ALIAS)));
+    }
+
+    private Info resolve(JsonNode routes) {
         String model = route(routes, chat);
         String vectors = switch (route(routes, embedding)) {
             case "hosted_vllm/assistant-embedding-qwen3:4b-local" -> "Qwen3 Embedding 4B (локально)";

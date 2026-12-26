@@ -83,7 +83,7 @@ public class DefaultAgent implements Agent {
         if (background) checkpoints.beforeChat(purpose);
         contextManager.begin(request);
         ContextRequest contextRequest = new ContextRequest(model, toolRegistry.definitions(execution),
-                windowTokens, reservedOutputTokens);
+                windowTokens, reservedOutputTokens, purpose);
         for (int iteration = progress.iterations(); iteration < maxIterations; iteration++) {
             checkDeadline(execution);
             if (background && iteration > progress.iterations()) checkpoints.beforeChat(purpose);

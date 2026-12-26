@@ -124,12 +124,16 @@ public class BudgetController {
     }
 
     public Hold reservePlan(ExecutionContext context, Purpose purpose, int requestBytes, int outputLimit) {
-        if (requestBytes <= 0 || requestBytes > 65536 || outputLimit <= 0) {
+        return reservePlan(context, purpose, requestBytes, outputLimit, Math.ceilDiv(requestBytes, 3));
+    }
+
+    public Hold reservePlan(ExecutionContext context, Purpose purpose, int requestBytes, int outputLimit, int inputForecast) {
+        if (requestBytes <= 0 || requestBytes > 65536 || outputLimit <= 0 || inputForecast <= 0) {
             throw new ContractException(new ErrorInfo(ErrorCode.CONTEXT_OVERFLOW,
                     "Запрос превышает лимит текстового маршрута подписки.", false));
         }
-        // Forecast only. The ledger uses the upper bound, never this byte-based approximation.
-        var estimate = new TokenUsage(Math.ceilDiv(requestBytes, 3), Math.min(128_000, outputLimit));
+        // Display only. The ledger always reserves the tariff's upper bound.
+        var estimate = new TokenUsage(inputForecast, Math.min(128_000, outputLimit));
         return reserve(context, PlanRouting.tariff(purpose, null), null, purpose, estimate);
     }
 
@@ -301,18 +305,24 @@ public class BudgetController {
                 } else {
                     var b = breakdown;
                     var selection = b.selection();
+                    var c = b.calibration();
                     db.update("""
                             INSERT INTO context_measurements (call_id, purpose, cache_read_reported, window_tokens,
                                 reserved_output_tokens, threshold_percent, instructions, tool_definitions,
                                 history, tool_results, memory, summary, framing, compaction_rounds, initial_input,
                                 limited_results, original_tool_results, dynamic_tools, available_tools,
-                                sent_tools, full_definition_tokens, cache_write_reported, cache_savings_usd)
-                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                sent_tools, full_definition_tokens, cache_write_reported, cache_savings_usd,
+                                jtokkit_input, calibration_permille, calibration_samples, margin_percent,
+                                calibration_profile, offset_tokens)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                             """, id, purpose.name(), cacheReadReported, b.windowTokens(), b.reservedOutputTokens(),
                             b.thresholdPercent(), b.instructions(), b.toolDefinitions(), b.history(), b.toolResults(),
                             b.memory(), b.summary(), b.framing(), b.compactionRounds(), b.initialInput(),
                             b.limitedResults(), b.originalToolResults(), selection.enabled(), selection.available(),
-                            String.join(",", selection.sent()), selection.fullDefinitionTokens(), cacheWriteReported, savings);
+                            String.join(",", selection.sent()), selection.fullDefinitionTokens(), cacheWriteReported, savings,
+                            c == null ? null : b.rawInput(), c == null ? null : c.permille(),
+                            c == null ? null : c.samples(), c == null ? null : c.marginPercent(),
+                            c == null ? null : c.profile(), c == null ? null : b.estimatedInput() - b.rawInput());
                 }
             });
             finished = true;

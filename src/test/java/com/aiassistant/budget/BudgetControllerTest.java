@@ -2,6 +2,7 @@ package com.aiassistant.budget;
 
 import com.aiassistant.budget.subscription.SubscriptionLimits;
 import com.aiassistant.budget.subscription.SubscriptionMonitor;
+import com.aiassistant.context.TokenCalibration;
 import com.aiassistant.contracts.common.ContractException;
 import com.aiassistant.contracts.common.ErrorCode;
 import com.aiassistant.contracts.common.ExecutionContext;
@@ -295,6 +296,36 @@ class BudgetControllerTest {
                 .isInstanceOfSatisfying(ContractException.class, e ->
                         assertThat(e.getError().getCode()).isEqualTo(ErrorCode.BUDGET_EXCEEDED));
         assertThat(controller.claimStopNotice()).isNull();
+    }
+
+    @Test
+    void calibrationUsesLast24EligibleMeasurementsOnly() {
+        db.update("INSERT INTO llm_budget_days VALUES (current_date, 1000)");
+        // The newest six calls are ineligible. Only the 24 preceding calls should contribute.
+        db.update("""
+                WITH data AS (
+                    SELECT i, gen_random_uuid() AS id FROM generate_series(1, 60) AS i
+                ), ledger AS (
+                    INSERT INTO llm_budget_calls(id, budget_day, task_id, workload, model, operation, started_at,
+                        finished_at, state, maximum_usd, cost_usd, input_tokens, cached_tokens)
+                    SELECT id, current_date, gen_random_uuid(), 'OWNER', ?, CASE WHEN i=58 THEN 'EMBED' ELSE 'CHAT' END,
+                        now(), now() + i * interval '1 second', CASE WHEN i=59 THEN 'UNKNOWN' ELSE 'SETTLED' END,
+                        1, CASE WHEN i<>59 THEN 0 END,
+                        CASE WHEN i=60 THEN 9000 WHEN i BETWEEN 31 AND 54 THEN 1100 ELSE 800 END, 700
+                    FROM data RETURNING id
+                )
+                INSERT INTO context_measurements(call_id, purpose, cache_read_reported, jtokkit_input, calibration_profile)
+                SELECT id, CASE WHEN i=57 THEN 'COMPACTION' ELSE 'GENERAL' END, true,
+                    CASE WHEN i=56 THEN NULL WHEN i=55 THEN 0 ELSE 1000 END, 'v2/a'
+                FROM data JOIN ledger USING (id)
+                """, SOL);
+        var estimator = new TokenCalibration(db);
+        assertThat(estimator.forModel(SOL, "v2/a").samples()).isEqualTo(24);
+        assertThat(estimator.forModel(SOL, "v2/a").offsetTokens()).isEqualTo(100);
+        assertThat(estimator.forModel(SOL, "v2/b").samples()).isZero();
+        assertThat(estimator.forModel(ASTRA, "v2/a").samples()).isZero();
+        db.update("UPDATE context_measurements SET calibration_profile = NULL");
+        assertThat(estimator.forModel(SOL, "v2/a").samples()).isZero();
     }
 
     @Test

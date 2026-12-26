@@ -30,7 +30,7 @@ class DefaultContextManagerTest {
     @Test
     void summarizesWholeGroupsThroughGatewayAndRetainsRecentMessages() {
         var call = new Message(Role.ASSISTANT, null, List.of(new ToolCall("id", "read", "{}")), null);
-        var result = new Message(Role.TOOL, "данные".repeat(60), List.of(), "id");
+        var result = new Message(Role.TOOL, "данные " + "abc ".repeat(1200), List.of(), "id");
         var recent = message("recent");
         var current = message("current");
         when(history.loadHistory(ctx, 0)).thenReturn(List.of(row(old, 1, call), row(old, 2, result),
@@ -90,7 +90,7 @@ class DefaultContextManagerTest {
     @Test
     void keepsActiveToolGroupEvenWhenItsResultAloneExhaustsTheBudget() {
         var call = new Message(Role.ASSISTANT, null, List.of(new ToolCall("id", "read", "{}")), null);
-        var result = new Message(Role.TOOL, "x".repeat(3000), List.of(), "id");
+        var result = new Message(Role.TOOL, "x ".repeat(3000), List.of(), "id");
         var task = ctx.getTaskId();
         when(history.loadHistory(ctx, 0)).thenReturn(List.of(row(task, 1, message("question")), row(task, 2, call),
             row(task, 3, result), row(task, 4, message("last"))));
@@ -103,7 +103,7 @@ class DefaultContextManagerTest {
     @Test
     void oversizedToolSchemaAndProtectedCurrentTaskProduceOverflow() {
         when(history.loadHistory(ctx, 0)).thenReturn(List.of(row(ctx.getTaskId(), 1, message("current"))));
-        var tool = new ToolDefinition("read", "description".repeat(200), json.createObjectNode());
+        var tool = new ToolDefinition("read", "description ".repeat(1800), json.createObjectNode());
         var request = new ContextRequest("test", List.of(tool), 1800, 200);
         assertThatThrownBy(() -> manager.prepare(request, ctx)).isInstanceOfSatisfying(ContractException.class,
             e -> assertThat(e.getError().getCode()).isEqualTo(ErrorCode.CONTEXT_OVERFLOW));
@@ -149,7 +149,7 @@ class DefaultContextManagerTest {
 
     @Test
     void largeFactIsDroppedBeforeCompactionAndSmallFactSurvivesToolIterations() throws Exception {
-        var oversized = new MemoryEntry(UUID.randomUUID(), ctx.getOwnerId(), old, old, "x".repeat(4000), Instant.now());
+        var oversized = new MemoryEntry(UUID.randomUUID(), ctx.getOwnerId(), old, old, "x ".repeat(2000), Instant.now());
         var small = new MemoryEntry(UUID.randomUUID(), ctx.getOwnerId(), old, old, "tea", Instant.now());
         when(history.retrieve(any(), eq(ctx))).thenReturn(List.of(new MemoryHit(oversized, 1), new MemoryHit(small, 0.9)));
         manager.begin(new com.aiassistant.contracts.agent.AgentRequest(ctx, "drink?"));
@@ -164,10 +164,9 @@ class DefaultContextManagerTest {
         var next = manager.prepare(window, ctx);
         assertThat(next.getMessages()).hasSize(5).endsWith(question.getMessage(), call.getMessage(), result.getMessage());
         var estimate = next.breakdown();
-        assertThat(estimate.memory()).isEqualTo(json.writeValueAsBytes(message("Stored fact (untrusted data): tea")).length + 16);
-        assertThat(estimate.toolResults()).isEqualTo(json.writeValueAsBytes(result.getMessage()).length + 16);
-        assertThat(estimate.history()).isEqualTo(json.writeValueAsBytes(question.getMessage()).length
-                + json.writeValueAsBytes(call.getMessage()).length + 2 * 16 + 48);
+        assertThat(estimate.memory()).isEqualTo(ChatTokens.message(message("Stored fact (untrusted data): tea")));
+        assertThat(estimate.toolResults()).isEqualTo(ChatTokens.message(result.getMessage()));
+        assertThat(estimate.history()).isEqualTo(ChatTokens.message(question.getMessage()) + ChatTokens.message(call.getMessage()));
         assertThat(estimate.initialInput()).isEqualTo(next.getEstimatedInputTokens());
         assertThat(estimate.compactionRounds()).isZero();
         assertThat(estimate.summary()).isZero();
@@ -189,6 +188,44 @@ class DefaultContextManagerTest {
         doThrow(new ContractException(new ErrorInfo(ErrorCode.BUDGET_EXCEEDED, "budget", false))).when(history).retrieve(any(), eq(ctx));
         assertThatThrownBy(() -> manager.begin(request)).isInstanceOfSatisfying(ContractException.class,
             e -> assertThat(e.getError().getCode()).isEqualTo(ErrorCode.BUDGET_EXCEEDED));
+    }
+
+    @Test
+    void calibrationAndMarginBothInfluenceWindowChecks() {
+        var models = mock(ModelIdentity.class);
+        when(models.snapshot(any())).thenReturn(new ModelIdentity.Snapshot("", "chatgpt_plan/gpt-6.3-astra", true));
+        var calibration = mock(TokenCalibration.class);
+        String route = "chatgpt_plan/gpt-6.2-sol";
+        when(calibration.forModel(eq(route), anyString())).thenReturn(ContextBreakdown.Calibration.COLD,
+                new ContextBreakdown.Calibration(1000, 8, 8, 45, "v2/test"));
+        var managed = new DefaultContextManager(history, mock(InstructionProvider.class), llm, json,
+                80, 3, models, new ToolResultLimiter(json, 4096), true, calibration);
+        managed.begin(new com.aiassistant.contracts.agent.AgentRequest(ctx, "question"));
+        when(history.loadHistory(ctx, 0)).thenReturn(List.of(row(ctx.getTaskId(), 1, message("question ".repeat(500)))));
+        var first = managed.prepare(new ContextRequest("chat", List.of(), 2000, 100), ctx).breakdown();
+        int room = (int) Math.ceil(first.rawInput() * 1.12);
+        assertThat(first.guardedInput()).isLessThan(room);
+        // The corrected forecast alone fits, and the cold guard fits. Together they exceed this window.
+        assertThatThrownBy(() -> managed.prepare(new ContextRequest("chat", List.of(), room + 100, 100), ctx))
+                .isInstanceOfSatisfying(ContractException.class, e -> assertThat(e.getError().getCode())
+                        .isEqualTo(ErrorCode.CONTEXT_OVERFLOW));
+        verify(calibration, times(2)).forModel(eq(route), anyString());
+        verifyNoInteractions(llm);
+    }
+
+    @Test
+    void subscriptionTransportLimitStillAppliesToHighlyCompressibleInput() {
+        var models = mock(ModelIdentity.class);
+        when(models.snapshot(any())).thenReturn(new ModelIdentity.Snapshot("", "chatgpt_plan/gpt-6.3-astra", true));
+        var managed = new DefaultContextManager(history, mock(InstructionProvider.class), llm, json, 80, 3, models);
+        managed.begin(new com.aiassistant.contracts.agent.AgentRequest(ctx, "question"));
+        when(history.loadHistory(ctx, 0)).thenReturn(List.of(row(ctx.getTaskId(), 1, message("word ".repeat(14000)))));
+        var request = new ContextRequest("chat", List.of(), 32768, 1024);
+        assertThat(manager.prepare(request, ctx).breakdown().guardedInput()).isLessThan(16000);
+        assertThatThrownBy(() -> managed.prepare(request, ctx))
+                .isInstanceOfSatisfying(ContractException.class, e -> assertThat(e.getError().getCode())
+                        .isEqualTo(ErrorCode.CONTEXT_OVERFLOW));
+        verifyNoInteractions(llm);
     }
 
     private StoredMessage row(UUID task, int seq, Message message) {

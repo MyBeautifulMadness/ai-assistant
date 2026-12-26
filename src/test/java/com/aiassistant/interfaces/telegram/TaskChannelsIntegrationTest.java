@@ -190,6 +190,62 @@ class TaskChannelsIntegrationTest {
     }
 
     @Test
+    void calibratesAcrossDialogsAndRestartsUsingTotalInputForOnlyTheRoutedModel(@TempDir Path root) throws Exception {
+        prepareDatabase();
+        Files.createDirectories(root.resolve(owner.toString()).resolve(workspace.toString()));
+        String path = null;
+        int raw = 0;
+        for (int run = 0; run < 2; run++) {
+            try (var gateway = new DemoGateway(false, true);
+                 var app = launch(new SpringApplicationBuilder(AssistantApplication.class), true, false,
+                         "--assistant.sandbox.workspace-root=" + root, "--assistant.llm.base-url=" + gateway.baseUrl(),
+                         "--assistant.llm.api-key=demo-virtual-key", "--assistant.llm.window-tokens=32768",
+                         "--assistant.llm.reserved-output-tokens=1024")) {
+                Api api = api(app);
+                var db = app.getBean(JdbcTemplate.class);
+                if (run == 1) {
+                    var old = api.request(path, null, null, true).body();
+                    assertThat(old.at("/last/inputTokens").asInt()).isEqualTo(440);
+                    assertThat(old.at("/last/cachedTokens").asInt()).isEqualTo(380);
+                    assertThat(old.at("/last/estimate/calibration/samples").asInt()).isZero();
+                    var astra = runDemoTask(api, db, gateway, "Спроектируй архитектуру системы морали",
+                            embedding(), answer("OK"));
+                    var isolated = api.request("conversations/" + astra.result().path("conversationNumber").asLong()
+                            + "/context", null, null, true).body();
+                    assertThat(isolated.at("/last/model").asText()).contains("Astra");
+                    assertThat(isolated.at("/last/estimate/calibration/samples").asInt()).isZero();
+                }
+                var reply = answer("OK").body().replace("\"prompt_tokens\":100", "\"prompt_tokens\":440")
+                        .replace("\"cached_tokens\":50", "\"cached_tokens\":380");
+                var task = runDemoTask(api, db, gateway, "Тест", embedding(), chat(200, reply));
+                path = "conversations/" + task.result().path("conversationNumber").asLong() + "/context";
+                var report = api.request(path, null, null, true).body();
+                assertThat(report.at("/last/model").asText()).contains("Sol");
+                var value = report.at("/last/estimate");
+                assertThat(value.at("/calibration/samples").asInt(-1)).isEqualTo(run);
+                if (run == 0) raw = value.path("rawInput").asInt();
+                assertThat(raw).isBetween(220, 420);
+                assertThat(value.path("rawInput").asInt()).isEqualTo(raw);
+                int forecast = value.path("estimatedInput").asInt();
+                if (run == 0) assertThat(forecast).isEqualTo(raw);
+                else assertThat(forecast).isGreaterThan(raw).isLessThan(440);
+                assertThat(value.at("/calibration/offsetTokens").asInt()).isEqualTo(forecast - raw);
+                assertThat(value.at("/calibration/profile").isMissingNode()).isTrue();
+                assertThat(report.path("text").asText()).contains("поправка");
+                int margin = value.at("/calibration/marginPercent").asInt();
+                assertThat(margin).isBetween(4, 25);
+                assertThat(value.path("guardedInput").asInt()).isEqualTo(Math.ceilDiv(forecast * (100 + margin), 100));
+                int output = task.calls().getLast().body().path("max_completion_tokens").asInt();
+                var cost = db.queryForObject("""
+                        SELECT estimated_usd FROM llm_budget_calls WHERE operation='CHAT' AND task_id=?
+                        """, java.math.BigDecimal.class, UUID.fromString(task.result().path("id").asText()));
+                assertThat(cost).isEqualByComparingTo(java.math.BigDecimal.valueOf(2L * forecast + 10L * output, 6));
+                assertThat(gateway.calls).isEmpty();
+            }
+        }
+    }
+
+    @Test
     void measuresToolSelectionAndLoadsMissingSchemasPerTask(@TempDir Path root) throws Exception {
         prepareDatabase();
         Path dir = Files.createDirectories(root.resolve(owner.toString()).resolve(workspace.toString()));
@@ -215,7 +271,7 @@ class TaskChannelsIntegrationTest {
                 assertThat(stats.at("/selection/sent").valueStream().map(JsonNode::asText).toList()).isEqualTo(tools);
                 if (!enabled) {
                     full = stats.path("toolDefinitions").asInt();
-                    before = stats.path("estimatedInput").asInt();
+                    before = stats.path("rawInput").asInt();
                     assertThat(tools).contains("read_file", "execute_shell", "remember").doesNotContain("request_tools");
                     assertThat(stats.path("savedToolDefinitionTokens").asInt()).isZero();
                     continue;
@@ -225,13 +281,14 @@ class TaskChannelsIntegrationTest {
                 assertThat(cost).isPositive().isLessThan(full / 2);
                 assertThat(stats.at("/selection/fullDefinitionTokens").asInt()).isEqualTo(full);
                 assertThat(stats.path("savedToolDefinitionTokens").asInt()).isEqualTo(full - cost);
-                assertThat(stats.path("estimatedInput").asInt()).isEqualTo(before - full + cost);
+                assertThat(stats.path("rawInput").asInt()).isEqualTo(before - full + cost);
                 System.out.printf("Identical prompt, estimated tool definitions: %d -> %d, input: %d -> %d%n",
-                        full, cost, before, stats.path("estimatedInput").asInt());
+                        full, cost, before, stats.path("rawInput").asInt());
                 var client = mock(TelegramClient.class);
                 bot(app, client).handleUpdate(897, message(TELEGRAM_USER, TELEGRAM_USER, "private", "/context " + number));
                 String summary = report.path("text").asText();
-                assertThat(summary).contains("Выбрано инструментов · 0 из", "request_tools", "Оценка описаний");
+                assertThat(summary).contains("Выбрано инструментов · 0 из", "request_tools", "Оценка описаний",
+                        "JTokkit", "С запасом 8%", "Разбивка JTokkit до поправки");
                 verify(client).send(TELEGRAM_USER, summary);
                 assertThat(runCli(app, root, "/context " + number + "\n/exit\n", "chat").replace("\r", "")).contains(summary);
                 assertThat(gateway.calls).isEmpty();

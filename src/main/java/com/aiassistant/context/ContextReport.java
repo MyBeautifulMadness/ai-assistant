@@ -108,14 +108,29 @@ public record ContextReport(long number, String zone, LastCall last, Totals tota
     }
 
     private static void appendEstimate(StringBuilder text, ContextBreakdown b) {
-        int percent = (int) (100L * b.estimatedInput() / b.inputLimit());
+        int percent = (int) (100L * b.guardedInput() / b.inputLimit());
         int filled = percent / 5;
         text.append("\n\nОкно приложения · ").append(n(b.windowTokens()))
-                .append(" · на ответ ").append(n(b.reservedOutputTokens()))
-                .append("\nОценка входа · ").append(n(b.estimatedInput())).append(" из ").append(n(b.inputLimit()))
+                .append(" · на ответ ").append(n(b.reservedOutputTokens()));
+        var correction = b.calibration();
+        if (correction != null) {
+            text.append("\nJTokkit · ").append(n(b.rawInput()));
+            if (correction.profile() == null) {
+                text.append(" × ").append(BigDecimal.valueOf(correction.permille(), 3).toPlainString().replace('.', ','));
+            } else {
+                int offset = b.estimatedInput() - b.rawInput();
+                text.append(" · поправка ").append(offset > 0 ? "+" : "").append(n(offset));
+            }
+            text.append(" · замеров ").append(correction.samples())
+                    .append("\nОценка входа · ").append(n(b.estimatedInput()))
+                    .append("\nС запасом ").append(correction.marginPercent()).append("% · ");
+        } else {
+            text.append("\nОценка входа по байтам · ");
+        }
+        text.append(n(b.guardedInput())).append(" из ").append(n(b.inputLimit()))
                 .append("\n").append("█".repeat(filled)).append("░".repeat(20 - filled)).append(" ").append(percent).append("%")
                 .append("\nПорог сжатия · ").append(n(b.thresholdTokens())).append(" (").append(b.thresholdPercent()).append("%)")
-                .append("\n\nРазбивка оценки в токенах")
+                .append(correction == null ? "\n\nРазбивка оценки в токенах" : "\n\nРазбивка JTokkit до поправки")
                 .append("\nИнструкции и навыки · ").append(n(b.instructions()))
                 .append("\nОписания инструментов · ").append(n(b.toolDefinitions()))
                 .append("\nИстория и поручение · ").append(n(b.history()))
@@ -141,8 +156,9 @@ public record ContextReport(long number, String zone, LastCall last, Totals tota
         if (b.limitedResults() > 0) {
             text.append("\n\nСокращено результатов · ").append(b.limitedResults())
                     .append("\nОбъём всех результатов · ").append(n(b.originalToolResults())).append(" → ").append(n(b.toolResults()))
-                    .append("\nОсвобождено по оценке · ").append(n(b.savedToolResultTokens()))
-                    .append(" токенов (").append(100L * b.savedToolResultTokens() / b.originalToolResults()).append("%)");
+                    .append(b.savedToolResultTokens() >= 0 ? "\nОсвобождено по оценке · " : "\nДополнительно по оценке · ")
+                    .append(n(Math.abs(b.savedToolResultTokens()))).append(" токенов (")
+                    .append(100L * Math.abs(b.savedToolResultTokens()) / b.originalToolResults()).append("%)");
         }
         if (b.compactionRounds() > 0) {
             text.append("\nСжатий перед запросом · ").append(b.compactionRounds())
