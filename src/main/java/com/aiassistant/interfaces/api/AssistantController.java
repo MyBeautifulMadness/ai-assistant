@@ -2,6 +2,8 @@ package com.aiassistant.interfaces.api;
 
 import com.aiassistant.budget.BudgetController;
 import com.aiassistant.budget.BudgetStatus;
+import com.aiassistant.budget.CostReport;
+import com.aiassistant.budget.CostReportService;
 import com.aiassistant.budget.subscription.SubscriptionLimits;
 import com.aiassistant.budget.subscription.SubscriptionMonitor;
 import com.aiassistant.contracts.common.Page;
@@ -51,10 +53,12 @@ class AssistantController {
     private final SubscriptionMonitor subscription;
     private final HostRecovery host;
     private final ContextReportService contextReports;
+    private final CostReportService costReports;
 
     AssistantController(ConversationService conversations, TaskService tasks, ReminderService reminders,
             ModelInfoService models, MemoryService memory, BudgetController budget, SubscriptionMonitor subscription,
-            HostRecovery host, ContextReportService contextReports) {
+            HostRecovery host, ContextReportService contextReports, CostReportService costReports) {
+        this.costReports = costReports;
         this.contextReports = contextReports;
         this.host = host;
         this.subscription = subscription;
@@ -74,6 +78,11 @@ class AssistantController {
     @GetMapping("/conversations/{number}/context")
     ContextReport context(@AuthenticationPrincipal UUID owner, @PathVariable long number) {
         return contextReports.report(owner, number);
+    }
+
+    @GetMapping("/cost")
+    CostReport cost(@RequestParam(defaultValue = "") String date) {
+        return costReports.report(date);
     }
 
     @GetMapping("/budget")

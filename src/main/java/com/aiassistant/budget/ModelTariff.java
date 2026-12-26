@@ -26,6 +26,20 @@ enum ModelTariff {
         return route;
     }
 
+    static String displayName(String route) {
+        for (var tariff : values()) {
+            if (tariff.route.equals(route)) return switch (tariff) {
+                case ASTRA -> "GPT-6.3 Astra";
+                case SOL -> "GPT-6.2 Sol";
+                case MINI -> "GPT-4o mini";
+                case EMBEDDING -> "text-embedding-3-small";
+                case LOCAL_CHAT -> "Qwen3 4B Instruct";
+                case LOCAL_EMBEDDING -> "Qwen3 Embedding 4B";
+            };
+        }
+        return route;
+    }
+
     String operation() {
         return chat ? "CHAT" : "EMBED";
     }

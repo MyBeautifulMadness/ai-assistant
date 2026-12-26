@@ -2,6 +2,7 @@ package com.aiassistant.interfaces.telegram;
 
 import com.aiassistant.AssistantApplication;
 import com.aiassistant.budget.BudgetController;
+import com.aiassistant.budget.CostReportService;
 import com.aiassistant.budget.subscription.SubscriptionMonitor;
 import com.aiassistant.cli.AssistantCli;
 import com.aiassistant.config.OwnerIdentity;
@@ -61,6 +62,7 @@ import java.nio.file.Path;
 import java.sql.DriverManager;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.LocalDate;
 import java.time.OffsetDateTime;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
@@ -84,6 +86,120 @@ class TaskChannelsIntegrationTest {
     private final String schema = "task_test_" + UUID.randomUUID().toString().replace("-", "");
     private final HttpClient http = HttpClient.newHttpClient();
     private final ObjectMapper json = new ObjectMapper();
+
+    @Test
+    void showsDailyCostAcrossChannelsWithoutCreatingTasks(@TempDir Path root) throws Exception {
+        prepareDatabase();
+        try (var app = launch(new SpringApplicationBuilder(AssistantApplication.class).profiles("task-demo"),
+                false, false, "--assistant.budget.zone=Asia/Tomsk")) {
+            Api api = api(app);
+            assertThat(api.request("cost", null, null, false).status()).isEqualTo(401);
+            var empty = api.request("cost", null, null, true).body();
+            assertThat(empty.path("text").asText()).contains("пока нет вызовов");
+            assertThat(empty.at("/totals/cacheHitPercent").isNull()).isTrue();
+            assertThat(empty.at("/totals/calls").asInt()).isZero();
+            assertThat(empty.path("zone").asText()).isEqualTo("Asia/Tomsk");
+            assertThat(empty.path("rateStatus").asText()).isEqualTo("UNAVAILABLE");
+            assertThat(empty.at("/totals/costRub").isNull()).isTrue();
+
+            var db = app.getBean(JdbcTemplate.class);
+            var day = LocalDate.parse(empty.path("day").asText());
+            db.update("INSERT INTO llm_budget_days (budget_day, limit_usd) VALUES (?, 20), (?, 20)", day, day.minusDays(1));
+            // Deliberately detached from tasks. A deleted conversation must not disappear from the bill.
+            db.update("""
+                    INSERT INTO llm_budget_calls (id, budget_day, task_id, workload, model, operation, started_at,
+                        finished_at, state, maximum_usd, cost_usd, input_tokens, output_tokens, cached_tokens, routing_reason)
+                    SELECT gen_random_uuid(), ?::date - age, gen_random_uuid(), source, model, op, now(),
+                           CASE WHEN state <> 'HELD' THEN now() END, state, maximum, cost, inp, outp, cached, reason
+                    FROM (VALUES
+                        (0,'OWNER','chatgpt_plan/gpt-6.2-sol','CHAT','SETTLED',1,0.1,100,10,50,'ANALYSIS'),
+                        (0,'OWNER','chatgpt_plan/gpt-6.2-sol','CHAT','SETTLED',1,0.2,300,12,0,'DEVELOPMENT'),
+                        (0,'BACKGROUND','chatgpt_plan/gpt-6.2-sol','CHAT','SETTLED',1,0.4,60,3,0,'ANALYSIS_BELOW_10_PERCENT'),
+                        (0,'OWNER','chatgpt_plan/gpt-6.3-astra','CHAT','SETTLED',1,0.7,200,4,10,'ANALYSIS'),
+                        (0,'BACKGROUND','chatgpt_plan/gpt-6.3-astra','CHAT','SETTLED',2,1.1,25,1,0,null),
+                        (0,'OWNER','hosted_vllm/assistant-embedding-qwen3:4b-local','EMBED','SETTLED',0,0,15,0,0,null),
+                        (0,'BACKGROUND','pending','CHAT','HELD',0.25,null,null,null,null,null),
+                        (0,'BACKGROUND','pending','CHAT','UNKNOWN',0.75,null,null,null,null,null),
+                        (0,'OWNER','rejected','CHAT','REJECTED',1,0,null,null,null,null),
+                        (1,'OWNER','yesterday','CHAT','SETTLED',5,5,500,40,0,null)
+                    ) AS r(age,source,model,op,state,maximum,cost,inp,outp,cached,reason)
+                    """, day);
+            db.update("""
+                    INSERT INTO context_measurements (call_id, purpose, cache_read_reported)
+                    SELECT id, routing_reason, true FROM llm_budget_calls WHERE routing_reason IN ('ANALYSIS','DEVELOPMENT')
+                    """);
+
+            var usdOnly = api.request("cost", null, null, true).body();
+            assertThat(usdOnly.path("text").asText()).contains("только в долларах", "$2,5").doesNotContain("₽");
+            assertThat(usdOnly.at("/byTask/ANALYSIS/costRub").isNull()).isTrue();
+            db.update("INSERT INTO cbr_usd_rates (budget_day,effective_date,rub_per_usd) VALUES (?,?,75)",
+                    day.minusDays(1), day.minusDays(2));
+            var fallback = api.request("cost", null, null, true).body();
+            assertThat(fallback.path("rateStatus").asText()).isEqualTo("FALLBACK");
+            assertThat(fallback.path("text").asText()).contains("рублях примерные", "187,5 ₽");
+            db.update("INSERT INTO cbr_usd_rates (budget_day,effective_date,rub_per_usd) VALUES (?,?,80)", day, day);
+            var report = api.request("cost", null, null, true).body();
+            assertThat(report.path("rateStatus").asText()).isEqualTo("CONFIRMED");
+            assertThat(report.path("rubPerUsd").decimalValue()).isEqualByComparingTo("80");
+            assertThat(report.path("limitRub").decimalValue()).isEqualByComparingTo("1600");
+            assertThat(report.path("text").asText()).contains("Курс ЦБ РФ", "80,0000 ₽");
+            assertThat(report.path("byModel")).hasSize(3);
+            assertThat(report.at("/totals/calls").asLong()).isEqualTo(6);
+            assertThat(report.at("/totals/totalTokens").asLong()).isEqualTo(730);
+            assertThat(report.at("/totals/costUsd").decimalValue()).isEqualByComparingTo("2.50");
+            assertThat(report.at("/totals/costRub").decimalValue()).isEqualByComparingTo("200");
+            assertThat(report.at("/totals/cacheInputTokens").asLong()).isEqualTo(600);
+            assertThat(report.at("/totals/cacheHitPercent").decimalValue()).isEqualByComparingTo("10");
+            assertThat(report.at("/totals/cacheHitCallPercent").decimalValue()).isEqualByComparingTo("66.67");
+            assertThat(report.at("/byWorkload/OWNER/costRub").decimalValue()).isEqualByComparingTo("80");
+            assertThat(report.at("/byWorkload/BACKGROUND/costUsd").decimalValue()).isEqualByComparingTo("1.5");
+            assertThat(report.at("/byTask/EMBED/cacheHitPercent").isNull()).isTrue();
+            assertThat(report.at("/byTask/ANALYSIS/costUsd").decimalValue()).isEqualByComparingTo("1.2");
+            assertThat(report.at("/byTask/ANALYSIS/cacheHitPercent").decimalValue()).isEqualByComparingTo("20");
+            var sol = report.path("byModel").path("chatgpt_plan/gpt-6.2-sol");
+            assertThat(sol.at("/totals/inputTokens").asInt()).isEqualTo(460);
+            assertThat(sol.at("/totals/cacheHitPercent").decimalValue()).isEqualByComparingTo("12.5");
+            assertThat(sol.at("/byWorkload/BACKGROUND/costRub").decimalValue()).isEqualByComparingTo("32");
+            assertThat(sol.at("/byTask/ANALYSIS/costUsd").decimalValue()).isEqualByComparingTo("0.5");
+            assertThat(sol.at("/byTask/ANALYSIS/outputTokens").asInt()).isEqualTo(13);
+            assertThat(sol.at("/byTask/ANALYSIS/cacheHitPercent").decimalValue()).isEqualByComparingTo("50");
+            assertThat(sol.at("/byTask/DEVELOPMENT/cacheHitPercent").isNumber()).isTrue();
+            assertThat(sol.at("/byTask/DEVELOPMENT/cacheHitPercent").decimalValue()).isZero();
+            assertThat(report.at("/budget/usedPercent").decimalValue()).isEqualByComparingTo("12.5");
+            assertThat(report.at("/budget/ownerReserveUsd").decimalValue()).isEqualByComparingTo("2");
+            assertThat(report.at("/budget/heldUsd").decimalValue()).isEqualByComparingTo("0.25");
+            assertThat(report.at("/budget/unknownUsd").decimalValue()).isEqualByComparingTo("0.75");
+            assertThat(report.at("/budget/availableUsd").decimalValue()).isEqualByComparingTo("16.5");
+            assertThat(report.at("/budget/backgroundAvailableUsd").decimalValue()).isEqualByComparingTo("14.5");
+            var text = report.path("text").asText();
+            assertThat(text).contains("GPT-6.3 Astra", "GPT-6.2 Sol", "Qwen3 Embedding", "Без классификации",
+                    "Анализ по всем моделям", "Разработка", "12,5%", "200 ₽", "нет замеров")
+                    .doesNotContain("yesterday", "rejected", "pending");
+            var client = mock(TelegramClient.class);
+            var bot = bot(app, client);
+            bot.handleUpdate(900, message(99, 99, "private", "/cost"));
+            verifyNoInteractions(client);
+            bot.handleUpdate(901, message(TELEGRAM_USER, TELEGRAM_USER, "private", "/cost"));
+            verify(client).send(TELEGRAM_USER, text);
+            String yesterday = day.minusDays(1).toString();
+            var past = api.request("cost?date=" + yesterday, null, null, true).body();
+            assertThat(past.path("rateStatus").asText()).isEqualTo("CONFIRMED");
+            assertThat(past.at("/rate/effectiveDate").asText()).isEqualTo(day.minusDays(2).toString());
+            assertThat(past.at("/totals/costRub").decimalValue()).isEqualByComparingTo("375");
+            String historical = past.path("text").asText();
+            assertThat(historical).contains("375 ₽").doesNotContain("примерные", "Доступно фону");
+            bot.handleUpdate(902, message(TELEGRAM_USER, TELEGRAM_USER, "private", "/cost " + yesterday));
+            verify(client).send(TELEGRAM_USER, historical);
+            assertThat(runCli(app, root, "/cost\n/cost " + yesterday + "\n/exit\n", "chat").replace("\r", ""))
+                    .contains(text, historical);
+            assertThat(json.readTree(runCli(app, root, "", "cost"))).isEqualTo(report);
+            assertThat(api.request("cost?date=" + day.plusDays(1), null, null, true).status()).isEqualTo(400);
+            assertThat(api.request("cost?date=2026-02-31", null, null, true).status()).isEqualTo(400);
+            assertThat(db.queryForObject("SELECT count(*) FROM tasks", Integer.class)).isZero();
+            assertThat(db.queryForObject("SELECT count(*) FROM llm_budget_calls", Integer.class)).isEqualTo(10);
+            assertThat(db.queryForObject("SELECT count(*) FROM llm_owner_activity", Integer.class)).isZero();
+        }
+    }
 
     @Test
     void demonstratesAgentFailureHandlingThroughHttpGateway(@TempDir Path root) throws Exception {
@@ -1516,7 +1632,8 @@ class TaskChannelsIntegrationTest {
         return new TelegramBot(client, app.getBean(OwnerIdentity.class), app.getBean(ConversationService.class),
             app.getBean(TaskService.class), app.getBean(TelegramTasks.class), app.getBean(ModelInfoService.class),
             app.getBean(MemoryService.class), app.getBean(BudgetController.class), app.getBean(SubscriptionMonitor.class),
-            app.getBean(com.aiassistant.host.HostRecovery.class), app.getBean(com.aiassistant.context.ContextReportService.class));
+            app.getBean(com.aiassistant.host.HostRecovery.class), app.getBean(com.aiassistant.context.ContextReportService.class),
+            app.getBean(CostReportService.class));
     }
 
     private JsonNode message(long from, long chat, String type, String text) {
@@ -1552,7 +1669,8 @@ class TaskChannelsIntegrationTest {
             "--assistant.owner.id=" + owner, "--assistant.owner.workspace-id=" + workspace,
             "--assistant.owner.cli-token=" + token, "--assistant.telegram.user-id=" + TELEGRAM_USER,
             "--assistant.telegram.enabled=" + telegram, "--assistant.telegram.token=12345:test_token",
-            "--assistant.subscription.codex-executable=", "--assistant.task.worker.enabled=" + worker};
+            "--assistant.subscription.codex-executable=", "--assistant.budget.cbr-enabled=false",
+            "--assistant.task.worker.enabled=" + worker};
         return app.run(java.util.stream.Stream.concat(java.util.Arrays.stream(commonArgs),
             java.util.Arrays.stream(extraArgs)).toArray(String[]::new));
     }

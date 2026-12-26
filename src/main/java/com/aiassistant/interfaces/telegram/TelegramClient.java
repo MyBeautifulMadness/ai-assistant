@@ -78,8 +78,14 @@ public class TelegramClient {
     void deliver(long chat, Long waitingMessage, String text) throws Failure, InterruptedException {
         for (int start = 0; start < text.length();) {
             int end = Math.min(start + MESSAGE_SIZE, text.length());
-            if (end < text.length() && Character.isHighSurrogate(text.charAt(end - 1))) {
-                end--;
+            if (end < text.length()) {
+                // Keep a report's model or task block together when it fits in the next message.
+                int boundary = text.lastIndexOf("\n\n", end - 2);
+                if (boundary >= start + MESSAGE_SIZE / 2) {
+                    end = boundary + 2;
+                } else if (Character.isHighSurrogate(text.charAt(end - 1))) {
+                    end--;
+                }
             }
             String part = text.substring(start, end);
             if (!part.isBlank()) {

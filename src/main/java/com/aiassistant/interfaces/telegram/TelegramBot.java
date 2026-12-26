@@ -1,6 +1,7 @@
 package com.aiassistant.interfaces.telegram;
 
 import com.aiassistant.budget.BudgetController;
+import com.aiassistant.budget.CostReportService;
 import com.aiassistant.budget.subscription.SubscriptionMonitor;
 import com.aiassistant.config.OwnerIdentity;
 import com.aiassistant.contracts.common.ContractException;
@@ -39,6 +40,7 @@ class TelegramBot {
         Отправьте сообщение или выберите команду.
         /model — показать модель, способ подключения и эмбеддинги
         /context [номер] — состав последнего запроса и расход токенов за диалог
+        /cost [ГГГГ-ММ-ДД] — токены, расходы и кэш за день по моделям и типам задач
         /budget — расходы, резерв владельца и темп фоновой работы
         /limits — остаток подписки Codex на 5 часов и неделю
         /host — состояние сервисов после сна
@@ -65,6 +67,7 @@ class TelegramBot {
     private final SubscriptionMonitor subscription;
     private final HostRecovery host;
     private final ContextReportService contextReports;
+    private final CostReportService costReports;
     private final UUID owner;
     private final long destination;
     private final Thread polling = Thread.ofVirtual().name("telegram-bot").unstarted(this::poll);
@@ -75,7 +78,8 @@ class TelegramBot {
 
     TelegramBot(TelegramClient client, OwnerIdentity identity, ConversationService conversations, TaskService tasks,
             TelegramTasks telegram, ModelInfoService models, MemoryService memory, BudgetController budget,
-            SubscriptionMonitor subscription, HostRecovery host, ContextReportService contextReports) {
+            SubscriptionMonitor subscription, HostRecovery host, ContextReportService contextReports, CostReportService costReports) {
+        this.costReports = costReports;
         this.contextReports = contextReports;
         this.host = host;
         this.subscription = subscription;
@@ -221,6 +225,7 @@ class TelegramBot {
             case "/start", "/help" -> HELP;
             case "/model" -> models.current().getText();
             case "/context" -> context(arg);
+            case "/cost" -> costReports.report(arg).getText();
             case "/budget" -> budget.status().getText();
             case "/limits" -> subscription.current().getText();
             case "/host" -> host.status().getText();

@@ -61,13 +61,21 @@ public class BudgetController {
     }
 
     public BudgetStatus status() {
-        SubscriptionLimits limits = monitor.current();
+        return currentStatus(monitor.current());
+    }
+
+    // Read the same daily ledger and owner reserves without polling subscription limits.
+    BudgetStatus ledgerStatus() {
+        return currentStatus(null);
+    }
+
+    private BudgetStatus currentStatus(SubscriptionLimits limits) {
         Instant now = clock.instant();
         return status(LocalDate.ofInstant(now, clock.getZone()), now, limits);
     }
 
     public boolean backgroundStopped() {
-        return status(LocalDate.now(clock), clock.instant(), null).getRoutingMode() == PlanRouting.Mode.STOP;
+        return ledgerStatus().getRoutingMode() == PlanRouting.Mode.STOP;
     }
 
     public LocalDate claimStopNotice() {

@@ -64,6 +64,14 @@ class TelegramClientTest {
     }
 
     @Test
+    void splitsLongReportsBetweenBlocksWithoutDroppingText() throws Exception {
+        String first = "Модель · Astra\n" + "а".repeat(3000) + "\n\n";
+        String second = "Модель · Sol\n" + "б".repeat(1200);
+        client.send(42, first + second);
+        assertThat(requests).extracting(r -> r.path("text").asText()).containsExactly(first, second);
+    }
+
+    @Test
     void sendsAnswerSeparatelyIfWaitingMessageWasDeleted() throws Exception {
         errors.add("Bad Request: message to edit not found");
         client.deliver(42, 51L, "Ответ");

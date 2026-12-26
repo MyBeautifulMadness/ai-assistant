@@ -89,6 +89,39 @@ class BudgetControllerTest {
     }
 
     @Test
+    void cbrRefreshSurvivesSleepRestartAndOutageWithoutPersistingFallbacks() throws Exception {
+        var source = mock(CbrClient.class);
+        var rates = new CbrRateService(db, source, "Asia/Tomsk", false);
+        var day = START.atZone(ZoneId.of("Asia/Tomsk")).toLocalDate();
+        var yesterday = day.minusDays(1);
+        var next = day.plusDays(1);
+        db.update("INSERT INTO llm_budget_days (budget_day,limit_usd) VALUES (?,35)", yesterday);
+        when(source.fetch(yesterday)).thenReturn(new CbrClient.Quote(yesterday, new BigDecimal("78.50")));
+        when(source.fetch(day)).thenReturn(new CbrClient.Quote(day, new BigDecimal("81.40")));
+        when(source.fetch(next)).thenThrow(new java.io.IOException("offline"))
+                .thenReturn(new CbrClient.Quote(next, new BigDecimal("82.50")));
+        rates.tick(START);
+        rates.tick(START.plusSeconds(60));
+        assertThat(rates.forDay(yesterday).rubPerUsd()).isEqualByComparingTo("78.50");
+        assertThat(rates.forDay(yesterday.minusDays(1))).isNull();
+        var restarted = new CbrRateService(db, source, "Asia/Tomsk", false);
+        restarted.tick(START.plusSeconds(600));
+        verify(source).fetch(day);
+        verify(source).fetch(yesterday);
+        Instant wake = START.plus(Duration.ofHours(34));
+        restarted.tick(wake);
+        restarted.tick(wake.plusSeconds(899));
+        verify(source).fetch(next);
+        assertThat(restarted.forDay(next).budgetDay()).isEqualTo(day);
+        assertThat(db.queryForObject("SELECT count(*) FROM cbr_usd_rates", Integer.class)).isEqualTo(2);
+        restarted.tick(wake.plusSeconds(900));
+        restarted.tick(wake.plusSeconds(3600));
+        verify(source, times(2)).fetch(next);
+        assertThat(restarted.forDay(next).rubPerUsd()).isEqualByComparingTo("82.50");
+        assertThat(restarted.forDay(day).rubPerUsd()).isEqualByComparingTo("81.40");
+    }
+
+    @Test
     void hostHoursGateOnlyBackgroundAndShiftTheDailyTargetToWorkingHours() {
         var host = new com.aiassistant.host.HostSchedule("Asia/Tomsk", "10:00", "00:00", Duration.ofMinutes(30));
         var pacer = new SubscriptionPacer(db, 15, Duration.ofMinutes(1), host);

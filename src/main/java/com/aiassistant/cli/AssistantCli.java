@@ -14,6 +14,7 @@ import java.io.IOException;
 import java.io.InputStreamReader;
 import java.io.Reader;
 import java.net.URI;
+import java.net.URLEncoder;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
@@ -111,6 +112,15 @@ public final class AssistantCli implements Callable<Integer> {
     @Command(name = "context", description = "Show the last input breakdown and token usage for a conversation.")
     int context(@Parameters(paramLabel = "NUMBER") long number) throws IOException, InterruptedException {
         return print(request("conversations/" + number + "/context", null, null));
+    }
+
+    @Command(name = "cost", description = "Show daily token usage, costs and cache rates by model and task type.")
+    int cost(@Parameters(arity = "0..1", paramLabel = "YYYY-MM-DD") String date) throws IOException, InterruptedException {
+        return print(request(costPath(date), null, null));
+    }
+
+    static String costPath(String date) {
+        return date == null || date.isBlank() ? "cost" : "cost?date=" + URLEncoder.encode(date, StandardCharsets.UTF_8);
     }
 
     @Command(name = "budget", description = "Show today's budget and reservations in API-equivalent USD.")
