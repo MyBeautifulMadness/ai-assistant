@@ -166,11 +166,16 @@ class TaskChannelsIntegrationTest {
             assertThat(sol.at("/byTask/DEVELOPMENT/cacheHitPercent").isNumber()).isTrue();
             assertThat(sol.at("/byTask/DEVELOPMENT/cacheHitPercent").decimalValue()).isZero();
             assertThat(report.at("/budget/usedPercent").decimalValue()).isEqualByComparingTo("12.5");
-            assertThat(report.at("/budget/ownerReserveUsd").decimalValue()).isEqualByComparingTo("2");
+            assertThat(report.at("/budget/ownerReserveUsd").decimalValue()).isEqualByComparingTo("7.84");
             assertThat(report.at("/budget/heldUsd").decimalValue()).isEqualByComparingTo("0.25");
             assertThat(report.at("/budget/unknownUsd").decimalValue()).isEqualByComparingTo("0.75");
             assertThat(report.at("/budget/availableUsd").decimalValue()).isEqualByComparingTo("16.5");
-            assertThat(report.at("/budget/backgroundAvailableUsd").decimalValue()).isEqualByComparingTo("14.5");
+            assertThat(report.at("/budget/backgroundAvailableUsd").decimalValue()).isEqualByComparingTo("8.66");
+            assertThat(report.at("/backgroundUsage/spentUsd").decimalValue()).isEqualByComparingTo("1.5");
+            assertThat(report.at("/backgroundUsage/quotaUsd").decimalValue()).isEqualByComparingTo("11.16");
+            assertThat(report.at("/backgroundUsage/unconfirmedUsd").decimalValue()).isEqualByComparingTo("1");
+            assertThat(report.at("/backgroundUsage/usedPercent").decimalValue()).isEqualByComparingTo("13.44");
+            assertThat(report.path("text").asText()).contains("Утилизация фона", "13,44%");
             var text = report.path("text").asText();
             assertThat(text).contains("GPT-6.3 Astra", "GPT-6.2 Sol", "Qwen3 Embedding", "Без классификации",
                     "Анализ по всем моделям", "Разработка", "12,5%", "200 ₽", "нет замеров")
@@ -183,6 +188,8 @@ class TaskChannelsIntegrationTest {
             verify(client).send(TELEGRAM_USER, text);
             String yesterday = day.minusDays(1).toString();
             var past = api.request("cost?date=" + yesterday, null, null, true).body();
+            assertThat(past.at("/backgroundUsage/usedPercent").decimalValue()).isZero();
+            assertThat(past.at("/backgroundUsage/quotaUsd").decimalValue()).isEqualByComparingTo("15");
             assertThat(past.path("rateStatus").asText()).isEqualTo("CONFIRMED");
             assertThat(past.at("/rate/effectiveDate").asText()).isEqualTo(day.minusDays(2).toString());
             assertThat(past.at("/totals/costRub").decimalValue()).isEqualByComparingTo("375");
@@ -260,6 +267,83 @@ class TaskChannelsIntegrationTest {
                 .isEqualTo("UNKNOWN_TOOL");
             assertThat(json.readTree(results.get(1).path("content").asText()).path("data").toString())
                 .contains("demo workspace note");
+        }
+    }
+
+    @Test
+    void underfundedSolParksBackgroundWithoutBlockingOwnerAndRetriesOnlyUndeliveredAlerts(@TempDir Path root)
+            throws Exception {
+        prepareDatabase();
+        Files.createDirectories(root.resolve(owner.toString()).resolve(workspace.toString()));
+        try (var gateway = new DemoGateway(false, true);
+             var app = launch(new SpringApplicationBuilder(AssistantApplication.class), false, false,
+                     "--assistant.sandbox.workspace-root=" + root, "--assistant.llm.base-url=" + gateway.baseUrl(),
+                     "--assistant.budget.zone=UTC", "--assistant.host.from=00:00",
+                     "--assistant.host.until=00:00", "--assistant.host.buffer=0s")) {
+            var db = app.getBean(JdbcTemplate.class);
+            var api = api(app);
+            var service = app.getBean(TaskService.class);
+            var conversations = app.getBean(ConversationService.class);
+            var client = mock(TelegramClient.class);
+            var bot = bot(app, client);
+            var day = LocalDate.now(ZoneOffset.UTC);
+            db.update("INSERT INTO llm_budget_days (budget_day,limit_usd) VALUES (?,35)", day);
+            db.update("""
+                    INSERT INTO llm_budget_calls (id, budget_day, task_id, workload, model, operation,
+                        started_at, finished_at, state, maximum_usd, cost_usd)
+                    VALUES (?, ?, ?, 'BACKGROUND', 'test', 'CHAT', now(), now(), 'SETTLED', 25.41, 25.41)
+                    """, UUID.randomUUID(), day, UUID.randomUUID());
+            var job = service.submitBackground(owner, conversations.create(owner, "work").getId(),
+                    "Напиши тест", "work", Duration.ofMinutes(1));
+            assertThat(db.queryForObject("SELECT background_purpose FROM tasks WHERE id=?", String.class, job.getId()))
+                    .isEqualTo("DEVELOPMENT");
+            var claimed = service.claimNext().orElseThrow();
+            org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                    app.getBean(com.aiassistant.contracts.agent.Agent.class).run(claimed.getRequest()))
+                    .isInstanceOfSatisfying(com.aiassistant.contracts.common.ContractException.class, failure -> {
+                        assertThat(failure.getError().getCode()).isEqualTo(ErrorCode.BUDGET_EXCEEDED);
+                        assertThat(service.deferBackground(job.getId(), failure.getError())).isTrue();
+                    });
+            assertThat(service.claimNext()).isEmpty();
+            assertThat(db.queryForObject("SELECT pause_reason FROM tasks WHERE id=?", String.class, job.getId()))
+                    .isEqualTo("SOL_RESERVE");
+            assertThat(db.queryForObject("SELECT resume_at FROM tasks WHERE id=?", OffsetDateTime.class, job.getId())
+                    .toInstant()).isEqualTo(day.plusDays(1).atStartOfDay(ZoneOffset.UTC).toInstant());
+            assertThat(gateway.calls).isEmpty();
+            var status = api.request("budget", null, null, true).body();
+            assertThat(status.path("routingMode").asText()).isEqualTo("SOL_ONLY");
+            assertThat(status.at("/backgroundPause/reason").asText()).isEqualTo("SOL_RESERVE");
+            assertThat(status.at("/backgroundPlan/usage/spentUsd").decimalValue()).isEqualByComparingTo("25.41");
+            assertThat(status.at("/backgroundPlan/usage/quotaUsd").decimalValue()).isEqualByComparingTo("27.16");
+            assertThat(status.at("/insights/recommendation/eligibleDays").asInt(-1)).isZero();
+            assertThat(status.at("/forecast/spendUsd").isNull()).isTrue();
+            assertThat(status.path("text").asText()).contains("Утилизация фона", "Рекомендация на завтра");
+            assertThat(api.request("cost", null, null, true).body().at("/budget/backgroundPause/reason").asText())
+                    .isEqualTo("SOL_RESERVE");
+            assertThat(runCli(app, root, "/budget\n/cost\n/exit\n", "chat"))
+                    .contains("Недостаточно резерва для Sol", "$1.75", "$1.96", "$7.84");
+            bot.handleUpdate(55, message(TELEGRAM_USER, TELEGRAM_USER, "private", "/budget"));
+            verify(client).send(TELEGRAM_USER, status.path("text").asText());
+            clearInvocations(client);
+            doThrow(new TelegramClient.Failure(2)).doNothing().when(client)
+                    .send(eq(TELEGRAM_USER), contains("Недостаточно резерва для Sol"));
+            bot.deliverBudgetNotice();
+            bot.deliverBudgetNotice();
+            verify(client, times(1)).send(eq(TELEGRAM_USER), contains("$1.75, требуется $1.96"));
+            db.update("UPDATE llm_budget_notices SET retry_after=now() - interval '1 second'");
+            bot.deliverBudgetNotice();
+            bot.deliverBudgetNotice();
+            verify(client, times(2)).send(eq(TELEGRAM_USER), contains("Недостаточно резерва для Sol"));
+            verify(client, never()).send(eq(TELEGRAM_USER), contains("менее 3%"));
+            db.update("UPDATE llm_budget_calls SET maximum_usd=26.5,cost_usd=26.5");
+            bot.deliverBudgetNotice();
+            bot.deliverBudgetNotice();
+            verify(client, times(1)).send(eq(TELEGRAM_USER), contains("менее 3%"));
+            assertThat(db.queryForObject("SELECT count(*) FROM llm_budget_notices WHERE sent_at IS NOT NULL",
+                    Integer.class)).isEqualTo(2);
+            var personal = service.submit(owner, new SubmitTaskRequest(conversations.create(owner, "owner").getId(),
+                    "спроектируй архитектуру", Channel.CLI, "owner"));
+            assertThat(service.claimNext().orElseThrow().getRequest().getContext().getTaskId()).isEqualTo(personal.getId());
         }
     }
 

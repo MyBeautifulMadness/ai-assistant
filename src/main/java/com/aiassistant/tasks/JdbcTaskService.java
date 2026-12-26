@@ -1,5 +1,7 @@
 package com.aiassistant.tasks;
 
+import com.aiassistant.budget.BudgetController;
+import com.aiassistant.agent.TaskClassifier;
 import com.aiassistant.budget.OwnerActivity;
 import com.aiassistant.host.HostRecovery;
 import com.aiassistant.host.HostSchedule;
@@ -39,18 +41,21 @@ class JdbcTaskService implements TaskService {
     private final JdbcTemplate db;
     private final ConversationService conversations;
     private final OwnerActivity activity;
+    private final BudgetController budget;
     private final ObjectMapper json;
     private final long deadlineMillis;
     private final HostSchedule schedule;
     private final HostRecovery recovery;
 
     JdbcTaskService(JdbcTemplate db, ConversationService conversations, ObjectMapper json, OwnerActivity activity,
+            BudgetController budget,
             @Value("${assistant.task.deadline:5m}") Duration deadline, HostSchedule schedule, HostRecovery recovery) {
         this.schedule = schedule;
         this.recovery = recovery;
         this.db = db;
         this.conversations = conversations;
         this.activity = activity;
+        this.budget = budget;
         this.json = json;
         deadlineMillis = deadline.toMillis();
         if (deadlineMillis <= 0) {
@@ -86,13 +91,16 @@ class JdbcTaskService implements TaskService {
             throw error(ErrorCode.NOT_FOUND, "Диалог не найден.");
         }
         var inserted = db.query("""
-            INSERT INTO tasks (id, owner_id, conversation_id, workspace_id, source, idempotency_key, text, trace_id, estimate_ms)
-            SELECT ?, owner_id, id, workspace_id, ?, ?, ?, ?, ?
+            INSERT INTO tasks (id, owner_id, conversation_id, workspace_id, source, idempotency_key, text, trace_id,
+                               estimate_ms, background_purpose)
+            SELECT ?, owner_id, id, workspace_id, ?, ?, ?, ?, ?, ?
             FROM conversations WHERE owner_id = ? AND id = ?
             ON CONFLICT (owner_id, source, idempotency_key) DO NOTHING
             RETURNING *
             """, this::view, UUID.randomUUID(), request.getSource().name(), key, request.getText(),
-            UUID.randomUUID().toString().replace("-", ""), estimate, ownerId, conversationId);
+            UUID.randomUUID().toString().replace("-", ""), estimate,
+            request.getSource() == Channel.BACKGROUND ? TaskClassifier.classify(request.getText()).name() : null,
+            ownerId, conversationId);
         if (!inserted.isEmpty()) {
             if (request.getSource() != Channel.BACKGROUND) activity.recordRequest(inserted.getFirst().getCreatedAt());
             return inserted.getFirst();
@@ -191,14 +199,21 @@ class JdbcTaskService implements TaskService {
             default -> 0;
         };
         if (seconds == 0) return false;
-        Instant retry = schedule.nextStart(Instant.now().plusSeconds(seconds));
+        // Re-read the ledger after the failed attempt. Never park a task overnight for a live hold.
+        var pause = error.getCode() == ErrorCode.BUDGET_EXCEEDED ? budget.backgroundPause() : null;
+        Instant retryAt = pause != null && pause.recheckAt() != null
+                ? pause.recheckAt() : Instant.now().plusSeconds(seconds);
+        if (error.getCode() == ErrorCode.RATE_LIMITED) retryAt = budget.nextBudgetCheck(retryAt);
+        Instant retry = schedule.nextStart(retryAt);
+        String reason = pause == null ? error.getCode().name() : pause.reason().name();
         return db.update("""
                 UPDATE tasks SET status='QUEUED', started_at=NULL, deadline=NULL, resume_at=?,
+                    prior_run_ms=prior_run_ms + greatest(0, extract(epoch FROM statement_timestamp()-started_at)*1000)::bigint,
                     pause_reason=?, pause_count=pause_count+1
                 WHERE id=? AND source='BACKGROUND' AND status='RUNNING' AND pending_tool_index IS NULL
                     AND NOT EXISTS (SELECT 1 FROM llm_budget_calls b WHERE b.task_id=tasks.id
                         AND b.state IN ('HELD','UNKNOWN'))
-                """, java.sql.Timestamp.from(retry), error.getCode().name(), taskId) == 1;
+                """, java.sql.Timestamp.from(retry), reason, taskId) == 1;
     }
 
     @Override

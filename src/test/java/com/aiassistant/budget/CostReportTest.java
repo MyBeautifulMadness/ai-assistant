@@ -31,11 +31,11 @@ class CostReportTest {
         var small = new Usage(1, 0, 1, new BigDecimal("0.00001"), new BigDecimal("0.0009"), 1, 0, 0, 0);
         assertThat(small.getCacheHitPercent()).isNull();
         var budget = new CostReport.Budget(BigDecimal.TEN, small.costUsd(), ZERO, ZERO, ZERO,
-                new BigDecimal("9.99999"), ZERO, ZERO, new BigDecimal("9.99999"), false);
+                new BigDecimal("9.99999"), ZERO, ZERO, new BigDecimal("9.99999"), false, null);
         var day = java.time.LocalDate.of(2026, 12, 26);
         var rate = new CbrRateService.Rate(day, day, BigDecimal.valueOf(90), java.time.Instant.EPOCH);
         var report = new CostReport(day, "Asia/Tomsk", rate,
-                budget, small, Map.of("OWNER", small, "BACKGROUND", Usage.empty(rate)), Map.of(), Map.of());
+                budget, null, small, Map.of("OWNER", small, "BACKGROUND", Usage.empty(rate)), Map.of(), Map.of());
         assertThat(report.getText()).contains("$0,00001 / <0,01 ₽", "Фон · $0 / 0 ₽").doesNotContain("null%");
     }
 

@@ -8,7 +8,8 @@ import java.util.Locale;
 import java.util.Map;
 
 /** Daily API-equivalent spend across all channels. Only settled calls contribute to usage. */
-public record CostReport(LocalDate day, String zone, CbrRateService.Rate rate, Budget budget, Usage totals,
+public record CostReport(LocalDate day, String zone, CbrRateService.Rate rate, Budget budget,
+                         BackgroundPlan.Usage backgroundUsage, Usage totals,
                          Map<String, Usage> byWorkload, Map<String, Usage> byTask, Map<String, Model> byModel) {
     private static final DateTimeFormatter DATE = DateTimeFormatter.ofPattern("dd.MM.yyyy");
     public enum RateStatus { CONFIRMED, FALLBACK, UNAVAILABLE }
@@ -28,10 +29,12 @@ public record CostReport(LocalDate day, String zone, CbrRateService.Rate rate, B
 
     public record Budget(BigDecimal limitUsd, BigDecimal spentUsd, BigDecimal usedPercent, BigDecimal heldUsd,
                          BigDecimal unknownUsd, BigDecimal availableUsd, BigDecimal ownerReserveUsd,
-                         BigDecimal extraOwnerReserveUsd, BigDecimal backgroundAvailableUsd, boolean blocked) {
+                         BigDecimal extraOwnerReserveUsd, BigDecimal backgroundAvailableUsd, boolean blocked,
+                         BudgetStatus.BackgroundPause backgroundPause) {
         Budget(BudgetStatus s) {
             this(s.limitUsd(), s.spentUsd(), percent(s.spentUsd(), s.limitUsd()), s.heldUsd(), s.unknownUsd(),
-                    s.availableUsd(), s.ownerReserveUsd(), s.extraOwnerReserveUsd(), s.backgroundAvailableUsd(), s.blocked());
+                    s.availableUsd(), s.ownerReserveUsd(), s.extraOwnerReserveUsd(), s.backgroundAvailableUsd(), s.blocked(),
+                    s.getBackgroundPause());
         }
     }
 
@@ -89,8 +92,9 @@ public record CostReport(LocalDate day, String zone, CbrRateService.Rate rate, B
             text.append("\nДоступно фону ").append(usd(budget.backgroundAvailableUsd))
                     .append("\nВ работе ").append(usd(budget.heldUsd))
                     .append(" · без подтверждения ").append(usd(budget.unknownUsd));
-            if (budget.blocked) text.append("\nВызовы приостановлены. Проверьте /budget.");
+            if (budget.backgroundPause != null) text.append("\n").append(budget.backgroundPause.text());
         }
+        if (backgroundUsage != null) text.append("\n").append(backgroundUsage.describe());
         if (totals.calls == 0) return text + "\n\nЗа этот день пока нет вызовов с подтверждённым расходом.";
 
         text.append("\n\nЗа сутки · вызовов ").append(n(totals.calls));
@@ -145,7 +149,7 @@ public record CostReport(LocalDate day, String zone, CbrRateService.Rate rate, B
         appendTokens(text, usage);
     }
 
-    private static String taskName(String purpose) {
+    static String taskName(String purpose) {
         return switch (purpose) {
             case "ARCHITECTURE" -> "Архитектура";
             case "REVIEW" -> "Ревью кода";

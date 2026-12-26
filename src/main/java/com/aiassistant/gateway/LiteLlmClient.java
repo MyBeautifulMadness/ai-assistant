@@ -61,6 +61,8 @@ public class LiteLlmClient implements LlmClient {
     private final int dimensions;
     private final TaskTelemetry telemetry;
     private final BudgetController budget;
+    @Value("${assistant.llm.chat-model:assistant-chat}")
+    private String chatAlias = "assistant-chat";
 
     public LiteLlmClient(ObjectMapper json, @Value("${assistant.llm.base-url}") String baseUrl,
             @Value("${assistant.llm.api-key}") String apiKey,
@@ -93,7 +95,12 @@ public class LiteLlmClient implements LlmClient {
             var response = http.send(request.build(), HttpResponse.BodyHandlers.ofString());
             if (response.statusCode() == 200) {
                 var payload = json.readTree(response.body());
-                if (payload != null && payload.path("data").isArray()) return payload.path("data");
+                if (payload != null && payload.path("data").isArray()) {
+                    var routes = payload.path("data");
+                    budget.observeChatRoutes(ModelInfoService.route(routes, chatAlias),
+                            ModelInfoService.route(routes, PlanRouting.SOL_ALIAS));
+                    return routes;
+                }
             }
         } catch (IOException ignored) {
             // The identity command can show "unknown". Billable requests require a known route.

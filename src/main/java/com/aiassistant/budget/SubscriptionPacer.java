@@ -18,7 +18,7 @@ import static com.aiassistant.budget.SubscriptionPace.State.*;
 
 @Component
 class SubscriptionPacer {
-    private static final long MIN_INTERVAL = 30;
+    static final long MIN_INTERVAL = 30;
     private static final long FIVE_HOURS = 5 * 3600;
     private static final long WEEK = 7 * 86400;
     private final JdbcTemplate db;

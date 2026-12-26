@@ -6,7 +6,7 @@ import java.util.Locale;
 import java.util.regex.Pattern;
 
 /** Classify the original instruction once. Never route on tool output, history, skills or memory. */
-final class TaskClassifier {
+public final class TaskClassifier {
     private static final Pattern ARCHITECTURE = Pattern.compile(
             "архитектур|спроектир|проектирован|декомпозиц|architectur|system design|design (?:the |a )?system");
     private static final Pattern REVIEW = Pattern.compile(
@@ -27,7 +27,7 @@ final class TaskClassifier {
     private static final Pattern DEVELOPMENT = Pattern.compile(
             "напиши|реализуй|исправ|тест|девлог|документац|gdscript|implement|test|fix|devlog|document");
 
-    static Purpose classify(String instruction) {
+    public static Purpose classify(String instruction) {
         String text = instruction.toLowerCase(Locale.ROOT).replace('ё', 'е').strip();
         if (ARCHITECTURE.matcher(text).find()) return Purpose.ARCHITECTURE;
         if (REVIEW.matcher(text).find()) return Purpose.REVIEW;

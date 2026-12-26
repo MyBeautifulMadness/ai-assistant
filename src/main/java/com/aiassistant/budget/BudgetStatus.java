@@ -19,11 +19,47 @@ public record BudgetStatus(LocalDate day, String zone, Instant resetsAt, BigDeci
         BigDecimal backgroundCommittedUsd, Instant nextBackgroundAt, boolean blocked,
         BigDecimal extraOwnerReserveUsd, Instant extraReserveUntil, boolean ownerBusy,
         BigDecimal pendingBackgroundUsd, Instant evaluatedAt, SubscriptionPace subscription,
-        HostSchedule.Window hostWindow, Instant nextHostStart) {
+        HostSchedule.Window hostWindow, Instant nextHostStart, boolean dualPlan, boolean liveHold,
+        BackgroundPlan backgroundPlan, BackgroundInsights insights) {
 
-    private static final BigDecimal OWNER_SHARE = new BigDecimal("0.15");
-    private static final BigDecimal TARGET_SHARE = new BigDecimal("0.95");
+    static final BigDecimal OWNER_SHARE = new BigDecimal("0.15");
     private static final BigDecimal EXTRA_SHARE = new BigDecimal("0.30");
+
+    public enum PauseReason { BELOW_3_PERCENT, SOL_RESERVE, ACTIVE_HOLD, TARIFF_OVERRUN }
+
+    public record BackgroundPause(PauseReason reason, Instant recheckAt, String text) {}
+
+    static BigDecimal baseReserve(BigDecimal limit, BigDecimal ownerUsed, boolean dual) {
+        return limit.multiply(OWNER_SHARE).subtract(ownerUsed)
+                .max(dual ? ModelTariff.ASTRA.shortRequestReserve() : ZERO);
+    }
+
+    // Routing thresholds and cash admission are independent. In particular SOL_ONLY
+    // is still the correct routing mode when even the cheapest hold no longer fits.
+    public BackgroundPause getBackgroundPause() {
+        if (blocked) return new BackgroundPause(PauseReason.TARIFF_OVERRUN, resetsAt,
+                "Вызовы приостановлены. Проверьте тарифы.");
+        boolean stopped = getRoutingMode() == PlanRouting.Mode.STOP;
+        BigDecimal needed = ModelTariff.SOL.shortRequestReserve();
+        if (!stopped && (!dualPlan || backgroundAvailableUsd.compareTo(needed) >= 0)) return null;
+        if (liveHold) {
+            return new BackgroundPause(PauseReason.ACTIVE_HOLD, null,
+                    "Фон ждёт расчёта текущих вызовов. Часть бюджета временно занята.");
+        }
+        Instant check = extraOwnerReserveUsd.signum() > 0 && extraReserveUntil.isBefore(resetsAt)
+                ? extraReserveUntil : resetsAt;
+        String reason = stopped ? "Осталось менее 3% фоновой квоты."
+                : "Недостаточно резерва для Sol. Доступно " + usd(backgroundAvailableUsd)
+                    + ", требуется " + usd(needed) + ".";
+        return new BackgroundPause(stopped ? PauseReason.BELOW_3_PERCENT : PauseReason.SOL_RESERVE, check,
+                "Фоновая работа приостановлена. " + reason + "\nПересчёт бюджета " + time(check) + " · " + zone);
+    }
+
+    private String backgroundState() {
+        var pause = getBackgroundPause();
+        if (pause != null) return "\n" + pause.text();
+        return getRoutingMode() == PlanRouting.Mode.SOL_ONLY ? " · только Sol" : " · выбор по задаче";
+    }
 
     public String getText() {
         return "Бюджет на " + day + " · " + zone + " · в ценах API\n"
@@ -32,20 +68,24 @@ public record BudgetStatus(LocalDate day, String zone, Instant resetsAt, BigDeci
                 + "\nДоступно " + usd(availableUsd) + ", из них для владельца сохранено " + usd(ownerReserveUsd)
                 + (extraReserveUntil == null ? "" : "\nВ том числе вне расписания " + usd(extraOwnerReserveUsd)
                         + " до " + time(extraReserveUntil))
+                + (dualPlan ? "\nРезерв одного вызова Astra · " + usd(ModelTariff.ASTRA.shortRequestReserve())
+                        + (availableUsd.compareTo(ModelTariff.ASTRA.shortRequestReserve()) < 0
+                                ? " · сейчас не хватает" : " · обеспечен") : "")
                 + "\nФону доступно до " + usd(backgroundAvailableUsd)
-                + "\nОстаток фоновой квоты " + getBackgroundPercent().toPlainString() + "% · " + switch (getRoutingMode()) {
-                    case NORMAL -> "выбор по задаче";
-                    case SOL_ONLY -> "только Sol";
-                    case STOP -> "фон остановлен, осталось менее 3%";
-                }
+                + "\nОстаток фоновой квоты " + getBackgroundPercent().toPlainString() + "%" + backgroundState()
                 + "\nОбновление в " + resetsAt.atZone(ZoneId.of(zone)).toLocalTime()
                 + "\nФон по расписанию · " + time(hostWindow.opens()) + " — " + time(hostWindow.cutoff())
                 + (hostWindow.accepts(evaluatedAt) ? "" : "\nПауза по расписанию до " + time(nextHostStart))
-                + (blocked ? "\nВызовы приостановлены. Проверьте тарифы." : "")
                 + (ownerBusy ? "\nФон на паузе, есть поручение владельца." : "")
+                + "\n\n" + backgroundPlan.describe()
+                + (insights == null ? "" : "\n" + insights.describe(this))
                 + (subscription == null ? "" : "\n\n" + subscription.describe()
                         + "\nФон Astra · " + planDecision(ModelTariff.ASTRA)
                         + "\nФон Sol · " + planDecision(ModelTariff.SOL));
+    }
+
+    public BackgroundInsights.Forecast getForecast() {
+        return insights == null ? null : insights.forecast(this);
     }
 
     public PlanRouting.Mode getRoutingMode() {
@@ -79,11 +119,11 @@ public record BudgetStatus(LocalDate day, String zone, Instant resetsAt, BigDeci
     }
 
     private String planDecision(ModelTariff tariff) {
-        if (getRoutingMode() == PlanRouting.Mode.STOP) return "остановлен";
+        if (blocked) return "проверьте тарифы";
+        if (getBackgroundPause() != null) return "пауза";
         if (tariff == ModelTariff.ASTRA && getRoutingMode() == PlanRouting.Mode.SOL_ONLY) return "остаток ниже 10%";
         if (!hostWindow.accepts(evaluatedAt)) return "вне рабочего интервала";
         if (ownerBusy) return "приоритет владельца";
-        if (blocked) return "проверьте тарифы";
         BigDecimal maximum = tariff.shortRequestReserve();
         if (backgroundAvailableUsd.compareTo(maximum) < 0) return "для вызова нужно " + usd(maximum);
         if (evaluatedAt.isBefore(nextBackgroundAt)) return "суточный график до " + time(nextBackgroundAt);
@@ -102,43 +142,38 @@ public record BudgetStatus(LocalDate day, String zone, Instant resetsAt, BigDeci
             BigDecimal held, BigDecimal unknown, BigDecimal background, boolean blocked) {
         return calculate(day, zone, limit, spent, held, unknown, background, blocked,
                 OwnerActivity.Status.INACTIVE, ZERO, ZERO, ZERO, day.atStartOfDay(zone).toInstant(), null,
-                new HostSchedule(zone.getId(), "00:00", "00:00", Duration.ZERO));
+                new HostSchedule(zone.getId(), "00:00", "00:00", Duration.ZERO), false, held.signum() > 0,
+                BackgroundPlan.Sample.empty(background), null);
     }
 
     static BudgetStatus calculate(LocalDate day, ZoneId zone, BigDecimal limit, BigDecimal spent,
             BigDecimal held, BigDecimal unknown, BigDecimal background, boolean blocked,
             OwnerActivity.Status activity, BigDecimal committedBefore, BigDecimal ownerBefore,
-            BigDecimal pendingBackground, Instant now, SubscriptionPace subscription, HostSchedule schedule) {
+            BigDecimal pendingBackground, Instant now, SubscriptionPace subscription, HostSchedule schedule,
+            boolean dualPlan, boolean liveHold, BackgroundPlan.Sample sample, BackgroundInsights insights) {
         Instant start = day.atStartOfDay(zone).toInstant();
         Instant reset = day.plusDays(1).atStartOfDay(zone).toInstant();
         BigDecimal committed = spent.add(held).add(unknown);
         BigDecimal ownerUsed = committed.subtract(background);
         BigDecimal free = blocked ? ZERO : limit.subtract(committed).max(ZERO);
-        BigDecimal base = limit.multiply(OWNER_SHARE);
-        BigDecimal reserve = base.subtract(ownerUsed).max(ZERO).min(free);
+        // A small owner request must not let background work eat into the next Astra hold.
+        BigDecimal protectedNow = baseReserve(limit, ownerUsed, dualPlan);
+        BigDecimal reserve = protectedNow.min(free);
         BigDecimal extra = ZERO;
         if (activity.extraSince() != null) {
             // Freeze the baseline at the first unexpected request. Subsequent background
             // spending cannot erode it, and owner spending above the base consumes it.
-            BigDecimal beforeFree = limit.subtract(committedBefore).subtract(base.subtract(ownerBefore).max(ZERO));
-            BigDecimal consumed = ownerUsed.subtract(ownerBefore.max(base)).max(ZERO);
+            BigDecimal protectedBefore = baseReserve(limit, ownerBefore, dualPlan);
+            BigDecimal beforeFree = limit.subtract(committedBefore).subtract(protectedBefore);
+            BigDecimal consumed = ownerUsed.add(protectedNow).subtract(ownerBefore).subtract(protectedBefore).max(ZERO);
             extra = beforeFree.multiply(EXTRA_SHARE).subtract(consumed).max(ZERO).min(free.subtract(reserve));
             reserve = reserve.add(extra);
         }
         BigDecimal backgroundFree = free.subtract(reserve).max(ZERO);
-        BigDecimal target = background.add(backgroundFree).multiply(TARGET_SHARE);
-
-        // Spread the target over the actual length of this local day. Work ahead of
-        // schedule waits, unused time allows catch-up, and owner spending reduces the target.
-        Instant next = schedule.nextStart(reset);
-        if (background.compareTo(target) < 0 && backgroundFree.signum() > 0) {
-            long millis = schedule.workingMillis(start, reset);
-            long usedTime = background.multiply(BigDecimal.valueOf(millis))
-                    .divide(target, 0, RoundingMode.CEILING).longValueExact();
-            next = schedule.afterWork(start, reset, usedTime);
-        }
+        var plan = BackgroundPlan.calculate(start, reset, now, schedule, backgroundFree, background, sample, dualPlan);
         return new BudgetStatus(day, zone.getId(), reset, limit, spent, held, unknown, free, reserve,
-                backgroundFree, target, background, next, blocked, extra, activity.extraUntil(), activity.busy(),
-                pendingBackground, now, subscription, schedule.currentOrNext(now), schedule.nextStart(now));
+                backgroundFree, plan.targetUsd(), background, plan.nextStart(), blocked, extra, activity.extraUntil(), activity.busy(),
+                pendingBackground, now, subscription, schedule.currentOrNext(now), schedule.nextStart(now), dualPlan, liveHold,
+                plan, insights);
     }
 }

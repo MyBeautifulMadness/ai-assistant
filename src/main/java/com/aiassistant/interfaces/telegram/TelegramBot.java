@@ -185,12 +185,11 @@ class TelegramBot {
     }
 
     void deliverBudgetNotice() throws InterruptedException {
-        var day = budget.claimStopNotice();
-        if (day == null) return;
+        var notice = budget.claimBudgetNotice();
+        if (notice == null) return;
         try {
-            client.send(destination, "Фоновая работа приостановлена. Осталось менее 3% фоновой квоты за "
-                    + day + ". Ваши поручения сохраняют приоритет. Подробнее — /budget.");
-            budget.stopNoticeSent(day);
+            client.send(destination, notice.text());
+            budget.budgetNoticeSent(notice);
         } catch (TelegramClient.Failure failure) {
             LOG.warn("Telegram budget notice delivery failed, will retry after lease expiry");
         }

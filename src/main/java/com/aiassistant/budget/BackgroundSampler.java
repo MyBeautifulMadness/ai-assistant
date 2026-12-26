@@ -1,0 +1,71 @@
+package com.aiassistant.budget;
+
+import com.aiassistant.host.HostRecovery;
+import com.aiassistant.host.HostSchedule;
+import jakarta.annotation.PreDestroy;
+import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.boot.context.event.ApplicationReadyEvent;
+import org.springframework.context.event.EventListener;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.stereotype.Component;
+
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.ZoneId;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+
+/** Only observe the current five-minute slot. Never backfill sleep, downtime or missing monitoring. */
+@Component
+@ConditionalOnProperty(name = "assistant.task.worker.enabled", havingValue = "true")
+class BackgroundSampler {
+    static final int SLOT_SECONDS = 300;
+    private final JdbcTemplate db;
+    private final HostSchedule schedule;
+    private final HostRecovery health;
+    private final ZoneId zone;
+    private final java.util.concurrent.ScheduledExecutorService timer = Executors.newSingleThreadScheduledExecutor(
+            Thread.ofPlatform().daemon().name("background-utilization").factory());
+    private long lastSlot = Long.MIN_VALUE;
+
+    BackgroundSampler(JdbcTemplate db, HostSchedule schedule, HostRecovery health,
+                      @Value("${assistant.budget.zone}") String zone) {
+        this.db = db;
+        this.schedule = schedule;
+        this.health = health;
+        this.zone = ZoneId.of(zone);
+    }
+
+    @EventListener(ApplicationReadyEvent.class)
+    void start() {
+        timer.scheduleWithFixedDelay(() -> {
+            try {
+                tick(Instant.now());
+            } catch (RuntimeException failure) {
+                LoggerFactory.getLogger(BackgroundSampler.class).warn("Background sample unavailable ({})",
+                        failure.getClass().getSimpleName());
+            }
+        }, 15, 60, TimeUnit.SECONDS);
+    }
+
+    @PreDestroy
+    void stop() { timer.shutdownNow(); }
+
+    void tick(Instant now) {
+        long slot = Math.floorDiv(now.getEpochSecond(), SLOT_SECONDS);
+        if (slot == lastSlot || !schedule.currentOrNext(now).accepts(now)) return;
+        var report = health.status();
+        boolean healthy = health.backgroundReady(now) && (!report.enabled() || report.codex() == HostRecovery.State.UP);
+        db.update("""
+                INSERT INTO background_observations (budget_day,slot,healthy,demand,owner_busy)
+                SELECT ?, ?, ? AND NOT EXISTS (SELECT 1 FROM tasks WHERE source='BACKGROUND'
+                        AND status='QUEUED' AND pause_reason='LLM_UNAVAILABLE'),
+                    EXISTS (SELECT 1 FROM tasks WHERE source='BACKGROUND' AND status IN ('QUEUED','RUNNING')),
+                    EXISTS (SELECT 1 FROM tasks WHERE source<>'BACKGROUND' AND status IN ('QUEUED','RUNNING'))
+                ON CONFLICT DO NOTHING
+                """, LocalDate.ofInstant(now, zone), slot, healthy);
+        lastSlot = slot;
+    }
+}

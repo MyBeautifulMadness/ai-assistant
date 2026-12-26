@@ -89,6 +89,120 @@ class BudgetControllerTest {
     }
 
     @Test
+    void forecastUsesFinishedBackgroundTasksAndIncludesEarlierAttemptsAndCacheDiscounts() {
+        var now = START.plusSeconds(12 * 3600);
+        var controller = at(now, "35");
+        snapshot(now, now.plusSeconds(66 * 3600), 55);
+        controller.observeChatRoutes(ASTRA, SOL);
+        var day = controller.status().day();
+        assertThat(controller.status().getForecast().spendUsd()).isNull();
+        db.update("INSERT INTO owners(id) VALUES (?)", owner.getOwnerId());
+        db.update("INSERT INTO workspaces(id,owner_id,label) VALUES (?,?,'work')",
+                owner.getWorkspaceId(), owner.getOwnerId());
+        db.update("INSERT INTO conversations(id,owner_id,workspace_id,title) VALUES (?,?,?,'example')",
+                owner.getConversationId(), owner.getOwnerId(), owner.getWorkspaceId());
+        db.update("INSERT INTO llm_budget_days(budget_day,limit_usd) VALUES (?,35)", day);
+        db.update("""
+                INSERT INTO tasks(id, owner_id, conversation_id, workspace_id, source, idempotency_key, text,
+                        trace_id, background_purpose, status, created_at)
+                SELECT gen_random_uuid(),?,?,?,'BACKGROUND','job-'||i,'test',repeat('1',32),'DEVELOPMENT',
+                        'QUEUED',? FROM generate_series(1,8) i
+                """, owner.getOwnerId(), owner.getConversationId(), owner.getWorkspaceId(), Timestamp.from(START));
+        assertThat(controller.status().getForecast().reason()).contains("3 завершённые");
+        db.update("""
+                UPDATE tasks SET status='SUCCEEDED',answer='ok',started_at=?,deadline=?,finished_at=?,
+                    iterations=2,prior_run_ms=5000 WHERE idempotency_key IN ('job-1','job-2','job-3')
+                """, Timestamp.from(now.minusSeconds(610)), Timestamp.from(now.minusSeconds(310)),
+                Timestamp.from(now.minusSeconds(600)));
+        db.update("""
+                INSERT INTO llm_budget_calls(id,budget_day,task_id,workload,model,operation,started_at,
+                    finished_at,state,maximum_usd,cost_usd,routing_reason)
+                SELECT gen_random_uuid(),?,t.id,'BACKGROUND',?,'CHAT',t.started_at,t.finished_at,'SETTLED',
+                       1.96,CASE WHEN n=1 THEN 0.030 ELSE 0.0205 END,'DEVELOPMENT'
+                FROM tasks t CROSS JOIN generate_series(1,2) n WHERE t.status='SUCCEEDED'
+                """, day, SOL);
+        var status = controller.status();
+        assertThat(status.insights().completedToday()).isEqualTo(3);
+        var profile = status.insights().profiles().getFirst();
+        assertThat(profile.model()).isEqualTo(SOL);
+        assertThat(profile.tasks()).isEqualTo(3);
+        assertThat(profile.meanCalls()).isEqualByComparingTo("2");
+        assertThat(profile.meanSeconds()).isEqualByComparingTo("15");
+        assertThat(profile.meanCostUsd()).isEqualByComparingTo("0.0505");
+        assertThat(status.backgroundPlan().usage().spentUsd()).isEqualByComparingTo("0.1515");
+        assertThat(status.backgroundPlan().meanCallUsd()).isEqualByComparingTo("0.02525");
+        assertThat(status.getForecast().matchedTasks()).isEqualTo(5);
+        assertThat(status.getForecast().spendUsd()).isEqualByComparingTo("0.404");
+        assertThat(status.getForecast().intervalSeconds()).isGreaterThanOrEqualTo(status.subscription().intervalSeconds());
+        assertThat(status.getText()).contains("Прогноз по 5 из 5", "Разработка", "вызовов 2");
+        var hold = controller.reservePlan(owner.asBackground(), Purpose.DEVELOPMENT, 400, 100);
+        var during = controller.status().backgroundPlan().usage();
+        assertThat(during.usedPercent()).isEqualByComparingTo(status.backgroundPlan().usage().usedPercent());
+        assertThat(during.unconfirmedUsd()).isEqualByComparingTo("1.96");
+        hold.close();
+        assertThat(controller.status().backgroundPlan().usage().unconfirmedUsd()).isEqualByComparingTo("1.96");
+    }
+
+    @Test
+    void observesTheActualSlotsOnlyAndSkipsSleepingHoursAcrossRestart() {
+        var host = new com.aiassistant.host.HostSchedule("Asia/Tomsk", "10:00", "00:00", Duration.ofMinutes(30));
+        var recovery = mock(com.aiassistant.host.HostRecovery.class);
+        var report = mock(com.aiassistant.host.HostRecovery.Report.class);
+        when(recovery.status()).thenReturn(report);
+        when(recovery.backgroundReady(any())).thenReturn(true);
+        var sampler = new BackgroundSampler(db, host, recovery, "Asia/Tomsk");
+        var morning = START.plusSeconds(10 * 3600);
+        sampler.tick(START);
+        sampler.tick(morning);
+        sampler.tick(morning.plusSeconds(100));
+        sampler.stop();
+        var afterRestart = new BackgroundSampler(db, host, recovery, "Asia/Tomsk");
+        afterRestart.tick(morning.plusSeconds(200));
+        afterRestart.tick(morning.plusSeconds(7200));
+        afterRestart.tick(START.plusSeconds(23 * 3600 + 1800));
+        afterRestart.stop();
+        assertThat(db.queryForObject("SELECT count(*) FROM background_observations", Integer.class)).isEqualTo(2);
+        assertThat(db.queryForObject("SELECT count(*) FROM background_observations WHERE demand", Integer.class)).isZero();
+    }
+
+    @Test
+    void weeklyAdviceIgnoresSleepEmptyQueueOutagesUnconfirmedCallsAndTodayAndNeverChangesLimit() {
+        var now = START.plusSeconds(12 * 3600);
+        var controller = at(now, "35");
+        controller.observeChatRoutes(ASTRA, SOL);
+        var day = controller.status().day();
+        for (int age = 0; age <= 8; age++) {
+            var d = day.minusDays(age);
+            db.update("INSERT INTO llm_budget_days(budget_day,limit_usd) VALUES (?,35)", d);
+            db.update("""
+                    INSERT INTO llm_budget_calls(id,budget_day,task_id,workload,model,operation,started_at,
+                            finished_at,state,maximum_usd,cost_usd,routing_reason)
+                    SELECT gen_random_uuid(),?,gen_random_uuid(),'BACKGROUND',?,'CHAT',now(),now(),
+                        'SETTLED',1.96,0.04,'DEVELOPMENT' FROM generate_series(1,400)
+                    """, d, SOL);
+            db.update("""
+                    INSERT INTO background_observations(budget_day,slot,healthy,demand,owner_busy)
+                    SELECT ?,i,?,?,false FROM generate_series(1,?) i
+                    """, d, age != 4, age != 5, age == 6 ? 40 : 288);
+        }
+        db.update("""
+                UPDATE llm_budget_calls SET state='UNKNOWN',cost_usd=null WHERE budget_day IN (?,?)
+                """, day.minusDays(7), day.minusDays(3));
+        var initial = controller.status().insights().recommendation();
+        assertThat(initial.eligibleDays()).isEqualTo(2);
+        assertThat(initial.suggestedDailyUsd()).isNull();
+        db.update("UPDATE llm_budget_calls SET state='SETTLED',cost_usd=0.04 WHERE budget_day=?", day.minusDays(3));
+        var after = controller.status();
+        assertThat(after.backgroundPlan().samples()).isEqualTo(24);
+        assertThat(after.backgroundPlan().meanCallUsd()).isEqualByComparingTo("0.04");
+        assertThat(after.insights().recommendation().eligibleDays()).isEqualTo(3);
+        assertThat(after.insights().recommendation().suggestedDailyUsd()).isEqualByComparingTo("25.62");
+        assertThat(after.limitUsd()).isEqualByComparingTo("35");
+        assertThat(db.queryForObject("SELECT count(*) FROM llm_budget_days WHERE limit_usd <> 35",
+                Integer.class)).isZero();
+    }
+
+    @Test
     void cbrRefreshSurvivesSleepRestartAndOutageWithoutPersistingFallbacks() throws Exception {
         var source = mock(CbrClient.class);
         var rates = new CbrRateService(db, source, "Asia/Tomsk", false);
@@ -134,7 +248,8 @@ class BudgetControllerTest {
         var status = BudgetStatus.calculate(java.time.LocalDate.of(2026, 12, 23), ZoneId.of("Asia/Tomsk"),
                 new BigDecimal("100"), new BigDecimal("40.375"), BigDecimal.ZERO, BigDecimal.ZERO,
                 new BigDecimal("40.375"), false, OwnerActivity.Status.INACTIVE, BigDecimal.ZERO, BigDecimal.ZERO,
-                BigDecimal.ZERO, START, null, host);
+                BigDecimal.ZERO, START, null, host, false, false,
+                BackgroundPlan.Sample.empty(new BigDecimal("40.375")), null);
         assertThat(status.nextBackgroundAt()).isEqualTo(START.plusSeconds(16 * 3600 + 45 * 60));
     }
 
@@ -193,6 +308,7 @@ class BudgetControllerTest {
 
     private BudgetController withSpend(Instant now, String daily, String spent) {
         var controller = at(now, daily);
+        controller.observeChatRoutes(ASTRA, SOL);
         snapshot(now, now.plusSeconds(66 * 3600), 55);
         var day = controller.status().day();
         db.update("INSERT INTO llm_budget_days(budget_day,limit_usd) VALUES (?,?)", day, new BigDecimal(daily));
@@ -233,7 +349,7 @@ class BudgetControllerTest {
     @Test
     void routesAtEightPercentWithRealLedgerAndSharesThePlanAcrossModels() throws Exception {
         Instant now = START.plusSeconds(85_000);
-        var controller = withSpend(now, "35", "27.37");
+        var controller = withSpend(now, "35", "24.9872");
         var background = owner.asBackground();
         var status = controller.status();
         assertThat(status.getBackgroundPercent()).isEqualByComparingTo("8");
@@ -295,16 +411,16 @@ class BudgetControllerTest {
                 .isInstanceOf(ContractException.class);
         assertThat(controller.status().getRoutingMode()).isEqualTo(PlanRouting.Mode.SOL_ONLY);
         db.update("UPDATE llm_budget_calls SET maximum_usd=825,cost_usd=825 WHERE model=?", MINI);
-        assertThat(controller.backgroundStopped()).isTrue();
+        assertThat(controller.backgroundPause().reason()).isEqualTo(BudgetStatus.PauseReason.BELOW_3_PERCENT);
         assertThatThrownBy(() -> controller.reservePlan(background, Purpose.GENERAL, 300, 400))
                 .isInstanceOf(ContractException.class);
         assertThatThrownBy(() -> controller.reserve(background, ModelTariff.LOCAL_EMBEDDING.route(), false, 0, 1))
                 .isInstanceOf(ContractException.class);
-        var day = controller.claimStopNotice();
-        assertThat(day).isEqualTo(controller.status().day());
-        assertThat(controller.claimStopNotice()).isNull();
-        controller.stopNoticeSent(day);
-        assertThat(at(now.plusSeconds(90), "1000").claimStopNotice()).isNull();
+        var notice = controller.claimBudgetNotice();
+        assertThat(notice.day()).isEqualTo(controller.status().day());
+        assertThat(controller.claimBudgetNotice()).isNull();
+        controller.budgetNoticeSent(notice);
+        assertThat(at(now.plusSeconds(90), "1000").claimBudgetNotice()).isNull();
         var personal = controller.reservePlan(owner, Purpose.REVIEW, 300, 400);
         assertThat(personal.model()).isEqualTo(ASTRA);
         personal.rejected();
@@ -316,19 +432,135 @@ class BudgetControllerTest {
     @Test
     void aTemporaryHoldCannotTriggerAStopMessageAndUnderfundedSolDoesNotStart() {
         Instant now = START.plusSeconds(85_000);
-        var controller = withSpend(now, "35", "27.37");
+        var controller = withSpend(now, "35", "24.9872");
         var background = owner.asBackground();
         var pending = controller.reservePlan(background, Purpose.DEVELOPMENT, 400, 1024);
-        assertThat(controller.backgroundStopped()).isTrue();
-        assertThat(controller.claimStopNotice()).isNull();
+        assertThat(controller.backgroundPause().reason()).isEqualTo(BudgetStatus.PauseReason.ACTIVE_HOLD);
+        assertThat(controller.claimBudgetNotice()).isNull();
         pending.rejected();
         assertThat(controller.status().getRoutingMode()).isEqualTo(PlanRouting.Mode.SOL_ONLY);
-        // $1.75 is above 3% of $29.75 but below the $1.96 reservation.
-        db.update("UPDATE llm_budget_calls SET maximum_usd=28,cost_usd=28 WHERE model=?", MINI);
+        assertThat(controller.backgroundPause()).isNull();
+        // $1.75 is above 3% of $27.16 but below the $1.96 reservation.
+        db.update("UPDATE llm_budget_calls SET maximum_usd=25.41,cost_usd=25.41 WHERE model=?", MINI);
         assertThatThrownBy(() -> controller.reservePlan(background, Purpose.DEVELOPMENT, 400, 1024))
-                .isInstanceOfSatisfying(ContractException.class, e ->
-                        assertThat(e.getError().getCode()).isEqualTo(ErrorCode.BUDGET_EXCEEDED));
-        assertThat(controller.claimStopNotice()).isNull();
+                .isInstanceOfSatisfying(ContractException.class, e -> {
+                    assertThat(e.getError().getCode()).isEqualTo(ErrorCode.BUDGET_EXCEEDED);
+                    assertThat(e.getError().isRetryable()).isTrue();
+                });
+        var status = controller.status();
+        assertThat(status.getRoutingMode()).isEqualTo(PlanRouting.Mode.SOL_ONLY);
+        assertThat(status.getBackgroundPause().recheckAt()).isEqualTo(status.resetsAt());
+        assertThat(status.getText()).contains("6.44%", "Недостаточно резерва для Sol", "$1.75", "$1.96")
+                .doesNotContain("менее 3%", "только Sol");
+        var notice = controller.claimBudgetNotice();
+        assertThat(notice.reason()).isEqualTo(BudgetStatus.PauseReason.SOL_RESERVE);
+        assertThat(controller.claimBudgetNotice()).isNull();
+        var restarted = at(now.plusSeconds(60), "35");
+        assertThat(restarted.claimBudgetNotice()).isEqualTo(notice);
+        restarted.budgetNoticeSent(notice);
+        assertThat(at(now.plusSeconds(121), "35").claimBudgetNotice()).isNull();
+        db.update("UPDATE llm_budget_calls SET maximum_usd=26.5,cost_usd=26.5 WHERE model=?", MINI);
+        assertThat(restarted.claimBudgetNotice().reason()).isEqualTo(BudgetStatus.PauseReason.BELOW_3_PERCENT);
+    }
+
+    @Test
+    void expiredHoldIsNotRefundedAndOnlyOneWorkerCanClaimThePause() throws Exception {
+        var now = START.plusSeconds(85_000);
+        var controller = withSpend(now, "35", "24.9872");
+        controller.reservePlan(owner.asBackground(), Purpose.GENERAL, 400, 100);
+        assertThat(controller.claimBudgetNotice()).isNull();
+        db.update("UPDATE llm_budget_calls SET task_deadline=? WHERE state='HELD'", Timestamp.from(now));
+        assertThat(controller.status().heldUsd()).isEqualByComparingTo("1.96");
+        assertThat(controller.status().backgroundAvailableUsd()).isEqualByComparingTo("0.2128");
+        var start = new CountDownLatch(1);
+        try (var pool = Executors.newVirtualThreadPerTaskExecutor()) {
+            var claims = new ArrayList<Future<BudgetController.BudgetNotice>>();
+            for (int i = 0; i < 5; i++) {
+                var instance = at(now, "35");
+                claims.add(pool.submit(() -> {
+                    start.await();
+                    return instance.claimBudgetNotice();
+                }));
+            }
+            start.countDown();
+            int notices = 0;
+            for (var claim : claims) {
+                var notice = claim.get(10, TimeUnit.SECONDS);
+                if (notice == null) continue;
+                assertThat(notice.reason()).isEqualTo(BudgetStatus.PauseReason.BELOW_3_PERCENT);
+                notices++;
+            }
+            assertThat(notices).isEqualTo(1);
+        }
+    }
+
+    @Test
+    void exactlyThreePercentUsesTheCashReasonAndLowDailyLimitCanPauseEvenInNormalMode() {
+        var now = START.plusSeconds(85_000);
+        var controller = withSpend(now, "35", "26.3452");
+        assertThat(controller.status().getBackgroundPercent()).isEqualByComparingTo("3");
+        assertThat(controller.backgroundPause().reason()).isEqualTo(BudgetStatus.PauseReason.SOL_RESERVE);
+        var tomorrow = at(now.plusSeconds(86400), "9");
+        tomorrow.observeChatRoutes(ASTRA, SOL);
+        assertThat(tomorrow.status().getRoutingMode()).isEqualTo(PlanRouting.Mode.NORMAL);
+        assertThat(tomorrow.backgroundPause().reason()).isEqualTo(BudgetStatus.PauseReason.SOL_RESERVE);
+        assertThat(tomorrow.claimBudgetNotice().text()).contains("$1.16", "$1.96").doesNotContain("менее 3%");
+    }
+
+    @Test
+    void theLastSolHoldStillLeavesAnEntireAstraCallForOwnerEvenAfterSmallPersonalSpend() {
+        var now = START.plusSeconds(85_000);
+        var controller = withSpend(now, "35", "25.20");
+        var before = controller.status();
+        assertThat(before.ownerReserveUsd()).isEqualByComparingTo("7.84");
+        assertThat(before.backgroundAvailableUsd()).isEqualByComparingTo("1.96");
+        assertThat(before.isSolBackgroundAllowed()).isTrue();
+        var sol = controller.reservePlan(owner.asBackground(), Purpose.GENERAL, 400, 100);
+        assertThat(controller.status().availableUsd()).isEqualByComparingTo("7.84");
+        var astra = controller.reservePlan(owner, Purpose.ARCHITECTURE, 400, 100);
+        assertThat(astra.maximum()).isEqualByComparingTo("7.84");
+        assertThat(controller.status().availableUsd()).isZero();
+        astra.settle(new TokenUsage(1000, 100));
+        sol.rejected();
+        var after = controller.status();
+        assertThat(after.ownerReserveUsd()).isEqualByComparingTo("7.84");
+        assertThat(after.backgroundAvailableUsd()).isEqualByComparingTo("1.948");
+        assertThat(after.getBackgroundPause().reason()).isEqualTo(BudgetStatus.PauseReason.SOL_RESERVE);
+        controller.reservePlan(owner, Purpose.REVIEW, 400, 100).rejected();
+    }
+
+    @Test
+    void reserveIsCappedByRealMoneyAndDoesNotApplyToMiniOrLegacyProfiles() {
+        var controller = at(START, "5");
+        controller.observeChatRoutes(ASTRA, SOL);
+        assertThat(controller.status().ownerReserveUsd()).isEqualByComparingTo("5");
+        assertThat(controller.status().backgroundAvailableUsd()).isZero();
+        assertThat(controller.status().getText()).contains("сейчас не хватает");
+        assertThatThrownBy(() -> controller.reservePlan(owner, Purpose.ARCHITECTURE, 400, 100))
+                .isInstanceOf(ContractException.class).hasMessageContaining("$7.84");
+        controller.reservePlan(owner, Purpose.GENERAL, 400, 100).rejected();
+        controller.observeChatRoutes(MINI, "");
+        assertThat(controller.status().ownerReserveUsd()).isEqualByComparingTo("0.75");
+        controller.observeChatRoutes(ASTRA, "");
+        assertThat(controller.status().ownerReserveUsd()).isEqualByComparingTo("0.75");
+        assertThat(controller.backgroundPause()).isNull();
+    }
+
+    @Test
+    void extraReserveUsesOnlyUnprotectedCashAndSolCanResumeBeforeMidnight() {
+        var now = START.plusSeconds(3600);
+        var controller = withSpend(now, "35", "0");
+        activity.recordRequest(now);
+        assertThat(controller.status().extraOwnerReserveUsd()).isEqualByComparingTo("8.148");
+        assertThat(controller.status().backgroundAvailableUsd()).isEqualByComparingTo("19.012");
+        db.update("UPDATE llm_budget_calls SET maximum_usd=24.66,cost_usd=24.66 WHERE model=?", MINI);
+        var pause = controller.backgroundPause();
+        assertThat(pause.reason()).isEqualTo(BudgetStatus.PauseReason.SOL_RESERVE);
+        assertThat(pause.recheckAt()).isEqualTo(now.plusSeconds(1800));
+        var later = at(pause.recheckAt(), "35");
+        later.observeChatRoutes(ASTRA, SOL);
+        assertThat(later.backgroundPause()).isNull();
+        assertThat(later.status().backgroundAvailableUsd()).isEqualByComparingTo("2.5");
     }
 
     @Test
@@ -571,6 +803,8 @@ class BudgetControllerTest {
         assertThatThrownBy(() -> hold.settle(new TokenUsage(500_000, 10))).isInstanceOf(ContractException.class);
         assertThat(today.status().spentUsd()).isEqualByComparingTo("0.075006");
         assertThat(today.status().blocked()).isTrue();
+        assertThat(today.backgroundPause().reason()).isEqualTo(BudgetStatus.PauseReason.TARIFF_OVERRUN);
+        assertThat(today.claimBudgetNotice()).isNull();
         assertThatThrownBy(() -> today.reserve(owner, MINI, true, 10, 0)).isInstanceOf(ContractException.class);
         assertThat(at(START.plusSeconds(86400), "10").status().blocked()).isFalse();
     }

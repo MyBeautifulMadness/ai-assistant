@@ -81,10 +81,10 @@ class BudgetPolicyTest {
         var limit = new BigDecimal("100");
         var morning = BudgetStatus.calculate(day, zone, limit, half, ZERO, ZERO, half, false);
         assertThat(morning.ownerReserveUsd()).isEqualByComparingTo("15");
-        assertThat(morning.backgroundTargetUsd()).isEqualByComparingTo("80.75");
+        assertThat(morning.backgroundTargetUsd()).isEqualByComparingTo("76.5");
         assertThat(morning.nextBackgroundAt()).isEqualTo(start.plusSeconds(23 * 1800));
         var busy = BudgetStatus.calculate(day, zone, limit, half, new BigDecimal("50"), ZERO, half, false);
-        assertThat(busy.backgroundTargetUsd()).isEqualByComparingTo("47.5");
+        assertThat(busy.backgroundTargetUsd()).isEqualByComparingTo("45");
         assertThat(busy.nextBackgroundAt()).isAfter(morning.nextBackgroundAt());
         var done = BudgetStatus.calculate(day, zone, limit, new BigDecimal("80.75"), ZERO, ZERO,
                 new BigDecimal("80.75"), false);

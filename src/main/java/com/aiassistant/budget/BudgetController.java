@@ -36,6 +36,7 @@ public class BudgetController {
     private final OwnerActivity activity;
     private final SubscriptionMonitor monitor;
     private final SubscriptionPacer pacer;
+    private volatile Boolean dualPlan;
 
     @Autowired
     public BudgetController(JdbcTemplate db, PlatformTransactionManager transactions,
@@ -61,6 +62,14 @@ public class BudgetController {
     }
 
     public BudgetStatus status() {
+        var limits = monitor.current();
+        Instant now = clock.instant();
+        var day = LocalDate.ofInstant(now, clock.getZone());
+        var insights = BackgroundInsights.load(db, day, now, clock.getZone(), pacer.schedule());
+        return status(day, now, limits, dualPlan, insights);
+    }
+
+    public BudgetStatus preflight() {
         return currentStatus(monitor.current());
     }
 
@@ -71,42 +80,80 @@ public class BudgetController {
 
     private BudgetStatus currentStatus(SubscriptionLimits limits) {
         Instant now = clock.instant();
-        return status(LocalDate.ofInstant(now, clock.getZone()), now, limits);
+        return status(LocalDate.ofInstant(now, clock.getZone()), now, limits, dualPlan, null);
     }
 
-    public boolean backgroundStopped() {
-        return ledgerStatus().getRoutingMode() == PlanRouting.Mode.STOP;
+    // Reuse the gateway's existing metadata probe. Never do HTTP under a budget lock.
+    public void observeChatRoutes(String primary, String secondary) {
+        if (!primary.isEmpty()) dualPlan = PlanRouting.supported(primary, secondary);
     }
 
-    public LocalDate claimStopNotice() {
-        Instant now = clock.instant();
-        LocalDate day = LocalDate.ofInstant(now, clock.getZone());
-        var state = status(day, now, null);
-        // Do not announce a temporary dip caused by reserving the entire possible answer.
-        if (state.heldUsd().signum() > 0 || state.getRoutingMode() != PlanRouting.Mode.STOP) return null;
-        return db.update("""
-                UPDATE llm_budget_days SET stop_notice_after = ?
-                WHERE budget_day = ? AND stop_notice_sent_at IS NULL
-                AND (stop_notice_after IS NULL OR stop_notice_after <= ?)
-                """, Timestamp.from(now.plusSeconds(60)), day, Timestamp.from(now)) == 1 ? day : null;
+    public BudgetStatus.BackgroundPause backgroundPause() {
+        return ledgerStatus().getBackgroundPause();
     }
 
-    public void stopNoticeSent(LocalDate day) {
-        db.update("UPDATE llm_budget_days SET stop_notice_sent_at = ? WHERE budget_day = ?",
-                Timestamp.from(clock.instant()), day);
+    public Instant nextBudgetCheck(Instant earliest) {
+        var state = ledgerStatus();
+        if (state.liveHold() || state.ownerBusy() || !state.dualPlan()) return earliest;
+        var next = state.nextBackgroundAt();
+        // Avoid rounding a 45-second subscription wait up to two 30-second retries.
+        // Re-evaluate long waits periodically as the observed quota can change.
+        var pace = pacer.assess(monitor.current(), clock.instant());
+        if (pace.state() == SubscriptionPace.State.WAIT && pace.retryAt().isAfter(next)) {
+            var recheck = earliest.plusSeconds(270);
+            if (next.isBefore(recheck)) next = pace.retryAt().isBefore(recheck) ? pace.retryAt() : recheck;
+        }
+        if (state.extraReserveUntil() != null && state.extraReserveUntil().isBefore(next)) {
+            next = state.extraReserveUntil();
+        }
+        return next.isAfter(earliest) ? next : earliest;
     }
 
-    private BudgetStatus status(LocalDate day, Instant now, SubscriptionLimits limits) {
+    public record BudgetNotice(LocalDate day, BudgetStatus.PauseReason reason, String text) {}
+
+    public BudgetNotice claimBudgetNotice() {
+        var state = ledgerStatus();
+        var pause = state.getBackgroundPause();
+        if (pause == null || (pause.reason() != BudgetStatus.PauseReason.BELOW_3_PERCENT
+                && pause.reason() != BudgetStatus.PauseReason.SOL_RESERVE)) return null;
+        var now = state.evaluatedAt();
+        int rows = db.update("""
+                INSERT INTO llm_budget_notices AS n (budget_day, reason, retry_after) VALUES (?, ?, ?)
+                ON CONFLICT (budget_day, reason) DO UPDATE SET retry_after = excluded.retry_after
+                WHERE n.sent_at IS NULL AND n.retry_after <= ?
+                """, state.day(), pause.reason().name(), Timestamp.from(now.plusSeconds(60)), Timestamp.from(now));
+        return rows == 1 ? new BudgetNotice(state.day(), pause.reason(), pause.text()
+                + "\nВаши поручения сохраняют приоритет. Подробнее — /budget.") : null;
+    }
+
+    public void budgetNoticeSent(BudgetNotice notice) {
+        db.update("UPDATE llm_budget_notices SET sent_at = ? WHERE budget_day = ? AND reason = ?",
+                Timestamp.from(clock.instant()), notice.day(), notice.reason().name());
+    }
+
+    private BudgetStatus status(LocalDate day, Instant now, SubscriptionLimits limits, Boolean dual,
+                                BackgroundInsights insights) {
         var owner = activity.status(now);
         Timestamp since = owner.extraSince() == null ? null : Timestamp.from(owner.extraSince());
         var pace = limits == null ? null : pacer.assess(limits, now);
         return db.queryForObject("""
+                WITH recent AS MATERIALIZED (
+                    SELECT started_at, cost_usd, model FROM llm_budget_calls
+                    WHERE budget_day=? AND workload='BACKGROUND' AND state='SETTLED'
+                        AND operation='CHAT' AND cost_usd > 0
+                    ORDER BY started_at DESC, id DESC LIMIT 24
+                )
                 SELECT coalesce((SELECT limit_usd FROM llm_budget_days WHERE budget_day = ?), ?) AS daily_limit,
                        coalesce(sum(cost_usd), 0) AS spent,
                        coalesce(sum(maximum_usd) FILTER (WHERE state = 'HELD'), 0) AS held,
                        coalesce(sum(maximum_usd) FILTER (WHERE state = 'UNKNOWN'), 0) AS unknown,
                        coalesce(sum(coalesce(cost_usd, maximum_usd))
                            FILTER (WHERE workload = 'BACKGROUND'), 0) AS background,
+                       coalesce(sum(cost_usd) FILTER (WHERE workload='BACKGROUND' AND state='SETTLED'), 0) AS bg_spent,
+                       (SELECT count(*) FROM recent) AS samples,
+                       (SELECT coalesce(sum(cost_usd),0) FROM recent) AS chat_cost,
+                       (SELECT max(started_at) FROM recent) AS last_call,
+                       (SELECT avg(cost_usd) FROM recent WHERE model=? HAVING count(*)>=3) AS sol_mean,
                        coalesce(sum(coalesce(cost_usd, maximum_usd))
                            FILTER (WHERE started_at < ?), 0) AS committed_before,
                        coalesce(sum(coalesce(cost_usd, maximum_usd))
@@ -114,15 +161,23 @@ public class BudgetController {
                        bool_or(workload = 'OWNER' AND state = 'HELD' AND task_deadline > ?) AS owner_held,
                        coalesce(sum(maximum_usd) FILTER (WHERE workload = 'BACKGROUND' AND state = 'HELD'
                                 AND task_deadline > ?), 0) AS pending_background,
-                       bool_or(cost_usd > maximum_usd) AS blocked
+                       bool_or(state = 'HELD' AND maximum_usd > 0
+                                AND (task_deadline IS NULL OR task_deadline > ?)) AS live_hold,
+                       bool_or(cost_usd > maximum_usd) AS blocked,
+                       bool_or(routing_reason IS NOT NULL) AS routed_today
                 FROM llm_budget_calls WHERE budget_day = ?
                 """, (rs, row) -> BudgetStatus.calculate(day, clock.getZone(), rs.getBigDecimal("daily_limit"),
                 rs.getBigDecimal("spent"), rs.getBigDecimal("held"), rs.getBigDecimal("unknown"),
                 rs.getBigDecimal("background"), rs.getBoolean("blocked"),
                 new OwnerActivity.Status(owner.busy() || rs.getBoolean("owner_held"), owner.extraSince(), owner.extraUntil()),
                 rs.getBigDecimal("committed_before"), rs.getBigDecimal("owner_before"),
-                rs.getBigDecimal("pending_background"), now, pace, pacer.schedule()),
-                day, configuredLimit, since, since, Timestamp.from(now), Timestamp.from(now), day);
+                rs.getBigDecimal("pending_background"), now, pace, pacer.schedule(),
+                dual != null ? dual : rs.getBoolean("routed_today"), rs.getBoolean("live_hold"),
+                new BackgroundPlan.Sample(rs.getBigDecimal("bg_spent"), rs.getLong("samples"),
+                        rs.getBigDecimal("chat_cost"), rs.getTimestamp("last_call") == null ? null
+                        : rs.getTimestamp("last_call").toInstant(), rs.getBigDecimal("sol_mean")), insights),
+                day, day, configuredLimit, ModelTariff.SOL.route(), since, since,
+                Timestamp.from(now), Timestamp.from(now), Timestamp.from(now), day);
     }
 
     public Hold reserve(ExecutionContext context, String model, boolean chat, int outputLimit, int inputs) {
@@ -173,7 +228,7 @@ public class BudgetController {
             // Read the totals in a separate statement AFTER taking the lock to see concurrent commits.
             db.queryForObject("SELECT budget_day FROM llm_budget_days WHERE budget_day = ? FOR UPDATE",
                     LocalDate.class, day);
-            BudgetStatus budget = status(day, clock.instant(), limits);
+            BudgetStatus budget = status(day, clock.instant(), limits, purpose != null ? Boolean.TRUE : dualPlan, null);
             BudgetStatus backgroundBudget = background ? budget : null;
             // Choose AND reserve under the same row lock. Preflight checks can already be stale.
             ModelTariff tariff = purpose == null ? requested : PlanRouting.tariff(purpose, backgroundBudget);
@@ -197,8 +252,8 @@ public class BudgetController {
             }
             BigDecimal available = background ? budget.backgroundAvailableUsd() : budget.availableUsd();
             if (budget.blocked()) throw tariffExceeded();
-            if (background && (budget.getRoutingMode() == PlanRouting.Mode.STOP
-                    || tariff == ModelTariff.ASTRA && budget.getRoutingMode() == PlanRouting.Mode.SOL_ONLY)) {
+            if (background) checkBackgroundPause(budget.getBackgroundPause());
+            if (background && tariff == ModelTariff.ASTRA && budget.getRoutingMode() == PlanRouting.Mode.SOL_ONLY) {
                 throw new ContractException(new ErrorInfo(ErrorCode.BUDGET_EXCEEDED,
                         "Фоновый вызов отложен по остатку квоты. Проверьте /budget.", true));
             }
@@ -230,6 +285,13 @@ public class BudgetController {
                     Timestamp.from(now), maximum, Timestamp.from(context.getDeadline()), reason, estimated);
             return new Hold(id, tariff, maximum, reason, estimated);
         });
+    }
+
+    public static void checkBackgroundPause(BudgetStatus.BackgroundPause pause) {
+        if (pause == null) return;
+        var code = pause.reason() == BudgetStatus.PauseReason.ACTIVE_HOLD
+                ? ErrorCode.RATE_LIMITED : ErrorCode.BUDGET_EXCEEDED;
+        throw new ContractException(new ErrorInfo(code, pause.text(), true));
     }
 
     private static ContractException tariffExceeded() {

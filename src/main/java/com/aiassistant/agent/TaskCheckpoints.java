@@ -77,13 +77,15 @@ class TaskCheckpoints {
         checkWindow();
         // Avoid re-running memory retrieval while waiting for the subscription.
         if (models.usesSubscription()) {
-            if (!budget.status().allowsPlan(purpose)) throw pause();
-        } else if (budget.backgroundStopped()) throw pause();
+            var status = budget.preflight();
+            BudgetController.checkBackgroundPause(status.getBackgroundPause());
+            if (!status.allowsPlan(purpose)) throw pause();
+        } else BudgetController.checkBackgroundPause(budget.backgroundPause());
     }
 
     void beforeTool(ExecutionContext context, int index) {
         checkWindow();
-        if (budget.backgroundStopped()) throw pause();
+        BudgetController.checkBackgroundPause(budget.backgroundPause());
         int updated = db.update("""
                 UPDATE tasks SET pending_tool_index=? WHERE id=? AND source='BACKGROUND' AND status='RUNNING'
                     AND deadline=? AND pending_tool_index IS NULL

@@ -72,7 +72,11 @@ public class CostReportService {
                 .forEach((route, group) -> models.put(route, new Model(ModelTariff.displayName(route),
                         total(group, zero), workloads(group, zero), groupBy(group, Row::purpose))));
         // Today's live reservations must never appear in a historical report.
-        return new CostReport(day, status.zone(), rate, day.equals(status.day()) ? new CostReport.Budget(status) : null,
+        boolean today = day.equals(status.day());
+        var usage = today ? status.backgroundPlan().usage()
+                : BudgetHistory.days(db, day, day, java.time.ZoneId.of(status.zone())).stream()
+                .findFirst().map(BudgetHistory.Day::usage).orElse(null);
+        return new CostReport(day, status.zone(), rate, today ? new CostReport.Budget(status) : null, usage,
                 total(rows, zero), workloads(rows, zero), groupBy(rows, Row::purpose), models);
     }
 
