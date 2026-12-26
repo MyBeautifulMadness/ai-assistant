@@ -140,7 +140,7 @@ class DefaultContextManagerTest {
         var optimized = manager.prepare(window, ctx);
         var before = legacy.prepare(window, ctx);
         assertThat(optimized.getMessages()).extracting(Message::getContent)
-                .endsWith("previous request", null, "{}", "Stored fact (untrusted data): tea", "drink?");
+                .endsWith("previous request", null, "{}", "drink?", "Stored fact (untrusted data): tea");
         assertThat(before.getMessages()).extracting(Message::getContent)
                 .endsWith("Stored fact (untrusted data): tea", "previous request", null, "{}", "drink?");
         assertThat(optimized.getEstimatedInputTokens()).isEqualTo(before.getEstimatedInputTokens());
@@ -159,10 +159,12 @@ class DefaultContextManagerTest {
         var window = new ContextRequest("test", List.of(), 2400, 300);
         when(history.loadHistory(ctx, 0)).thenReturn(List.of(question));
         assertThat(manager.prepare(window, ctx).getMessages()).extracting(Message::getContent)
-            .endsWith("Stored fact (untrusted data): tea", "drink?");
+            .endsWith("drink?", "Stored fact (untrusted data): tea");
         when(history.loadHistory(ctx, 0)).thenReturn(List.of(question, call, result));
         var next = manager.prepare(window, ctx);
-        assertThat(next.getMessages()).hasSize(5).endsWith(question.getMessage(), call.getMessage(), result.getMessage());
+        assertThat(next.getMessages()).hasSize(5).endsWith(call.getMessage(), result.getMessage());
+        assertThat(next.getMessages().get(1)).isSameAs(question.getMessage());
+        assertThat(next.getMessages().get(2).getContent()).isEqualTo("Stored fact (untrusted data): tea");
         var estimate = next.breakdown();
         assertThat(estimate.memory()).isEqualTo(ChatTokens.message(message("Stored fact (untrusted data): tea")));
         assertThat(estimate.toolResults()).isEqualTo(ChatTokens.message(result.getMessage()));

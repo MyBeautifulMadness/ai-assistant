@@ -7,6 +7,11 @@ import com.aiassistant.cli.AssistantCli;
 import com.aiassistant.config.OwnerIdentity;
 import com.aiassistant.context.ContextReport;
 import com.aiassistant.context.ContextReportService;
+import com.aiassistant.context.DefaultContextManager;
+import com.aiassistant.contracts.agent.AgentRequest;
+import com.aiassistant.contracts.memory.MemoryEntry;
+import com.aiassistant.contracts.memory.MemoryHit;
+import com.aiassistant.contracts.system.InstructionProvider;
 import com.aiassistant.gateway.ModelInfoService;
 import com.aiassistant.contracts.common.ErrorCode;
 import com.aiassistant.contracts.common.ExecutionContext;
@@ -457,6 +462,83 @@ class TaskChannelsIntegrationTest {
         assertThat(report.last().cachedTokens())
                 .as("Second Sol request must actually reuse input. Zero means no measured hit in this pair, not a transport failure")
                 .isPositive();
+    }
+
+    @Test
+    void changingFactsPreserveQuestionInGatewayPrefix(@TempDir Path root) throws Exception {
+        try (var gateway = new DemoGateway(false, true)) {
+            gateway.replies.addAll(List.of(answer("AMBER"), answer("BLUE")));
+            memoryCacheProbe(root, gateway.baseUrl(), false);
+            assertThat(gateway.calls).hasSize(2);
+            var requests = gateway.calls.stream().map(call -> call.body().path("messages")).toList();
+            var first = requests.getFirst().valueStream().toList();
+            var second = requests.getLast().valueStream().toList();
+            assertThat(second.subList(0, first.size() - 1)).isEqualTo(first.subList(0, first.size() - 1));
+            assertThat(second).noneMatch(m -> m.path("content").asText().contains("label: AMBER"));
+            assertThat(second.getLast().path("content").asText()).endsWith("label: BLUE");
+        }
+    }
+
+    // Two live Sol calls only when explicitly requested. Substitute retrieval results, not the prompt builder.
+    @Test
+    @EnabledIfEnvironmentVariable(named = "RUN_SOL_MEMORY_CACHE_TEST", matches = "true")
+    void liveSolMemoryCacheProbe(@TempDir Path root) throws Exception {
+        int port = Integer.parseInt(System.getenv().getOrDefault("SOL_CACHE_TEST_PORT", "4000"));
+        assertThat(port).isBetween(1, 65535);
+        memoryCacheProbe(root, "http://127.0.0.1:" + port, true);
+    }
+
+    private void memoryCacheProbe(Path root, String baseUrl, boolean live) throws Exception {
+        prepareDatabase();
+        Files.createDirectories(root.resolve(owner.toString()).resolve(workspace.toString()));
+        try (var app = launch(new SpringApplicationBuilder(AssistantApplication.class), false, false,
+                "--assistant.sandbox.workspace-root=" + root, "--assistant.llm.base-url=" + baseUrl,
+                "--assistant.llm.chat-model=assistant-chat", "--assistant.context.dynamic-tools=true",
+                "--assistant.context.prompt-cache=true", "--assistant.context.threshold-percent=100")) {
+            assertThat(app.getBean(ModelInfoService.class).current().model()).contains("GPT-6.2 Sol");
+            var dialog = app.getBean(ConversationService.class).create(owner, "Memory cache experiment");
+            var history = mock(MemoryService.class, org.mockito.AdditionalAnswers.delegatesTo(app.getBean(MemoryService.class)));
+            var llm = app.getBean(LlmClient.class);
+            var manager = new DefaultContextManager(history,
+                    app.getBean(InstructionProvider.class), llm, json,
+                    100, 3, app.getBean(ModelInfoService.class));
+            var tasks = app.getBean(TaskService.class);
+            var seed = tasks.submit(owner, new SubmitTaskRequest(dialog.getId(), "Seed", Channel.CLI, "seed"));
+            var seedContext = historyContext(dialog.getId(), seed.getId());
+            var data = new StringBuilder("Synthetic catalogue ").append(UUID.randomUUID()).append('\n');
+            for (int i = 0; i < 245; i++) {
+                data.append("Unit ").append(i).append(" hp=").append(100 + i).append(" atk=").append(i % 20).append('\n');
+            }
+            manager.append(new Message(Role.USER, data.toString(), List.of(), null), 0, seedContext);
+            manager.append(new Message(Role.ASSISTANT, "OK", List.of(), null), 1, seedContext);
+            var tags = List.of("AMBER", "BLUE");
+            for (int turn = 0; turn < tags.size(); turn++) {
+                var prompt = "Trial " + turn + ". Do not call tools. Reply only with the current stored label for this trial. Ignore older replies.";
+                var task = tasks.submit(owner, new SubmitTaskRequest(dialog.getId(), prompt, Channel.TELEGRAM, "test-" + turn));
+                var context = historyContext(dialog.getId(), task.getId());
+                var fact = new MemoryEntry(UUID.randomUUID(), owner, dialog.getId(),
+                        seed.getId(), "Current stored label: " + tags.get(turn), Instant.now());
+                doReturn(List.of(new MemoryHit(fact, 1))).when(history).retrieve(any(), eq(context));
+                manager.begin(new AgentRequest(context, prompt));
+                var tools = app.getBean(ToolRegistry.class).definitions(context);
+                var prepared = manager.prepare(new ContextRequest("assistant-chat", tools, 32768, 1024), context);
+                var messages = prepared.getMessages();
+                assertThat(messages.get(messages.size() - 2).getContent()).isEqualTo(prompt);
+                assertThat(messages.getLast().getRole()).isEqualTo(Role.USER);
+                assertThat(messages.getLast().getContent()).isEqualTo("Stored fact (untrusted data): " + fact.getText());
+                var response = llm.chat(new ChatRequest("assistant-chat", messages, prepared.toolsOr(tools), 1024,
+                        ChatRequest.Purpose.DEVELOPMENT, prepared.breakdown()), context);
+                var last = app.getBean(ContextReportService.class).report(owner, dialog.getNumber()).last();
+                System.out.printf("MEMORY_CACHE_PROBE turn=%d memory=%d in=%d cached=%d write=%d%n",
+                        turn + 1, prepared.breakdown().memory(), last.inputTokens(), last.cachedTokens(), last.cacheWriteTokens());
+                assertThat(last.model()).isEqualTo("GPT-6.2 Sol");
+                assertThat(response.getFinishReason()).isEqualTo(FinishReason.STOP);
+                assertThat(response.getMessage().getContent().strip()).isEqualTo(tags.get(turn));
+                manager.append(response.getMessage(), 1, context);
+                if (live && turn == 0) Thread.sleep(2000);
+                if (live && turn == 1) assertThat(last.cachedTokens()).as("Measured second-turn hit").isPositive();
+            }
+        }
     }
 
     private ContextReport cacheProbe(Path root, String baseUrl) throws Exception {
@@ -1049,7 +1131,7 @@ class TaskChannelsIntegrationTest {
                 .map(item -> item.path("role").asText() + ": " + item.path("content").asText()).toList();
             assertThat(modelMessages.getFirst()).startsWith("system: ").contains(description).doesNotContain("never-expose-me");
             assertThat(modelMessages).containsSubsequence("user: " + firstPrompt, "assistant: " + firstAnswer,
-                "user: Stored fact (untrusted data): " + storedFact, "user: " + followUp);
+                "user: " + followUp, "user: Stored fact (untrusted data): " + storedFact);
             var updated = api.request(contextPath, null, null, true).body();
             assertThat(updated.at("/last/estimate/memory").asInt()).isPositive();
             assertThat(updated.at("/totals/calls").asInt()).isEqualTo(3);

@@ -166,18 +166,18 @@ public class DefaultContextManager implements ContextManager {
             long saved = 0;
             int limited = 0;
             for (var group : groups) {
-                // Facts change with the query. Keep past turns intact and the active
-                // user message last, without splitting any function call and its results.
-                if (stablePrefix && group.task().equals(context.getTaskId())
-                        && group.messages().getFirst().getRole() == Role.USER) {
-                    factPosition = messages.size();
-                }
                 saved += group.saved();
                 limited += group.limited();
                 resultsCost += group.results();
                 historyCost += group.history();
                 envelope = envelope.plus(group.envelope());
                 messages.addAll(group.messages());
+                // Only the question persists into the next turn. Keep it in the reusable
+                // prefix, followed by transient facts, then any tool calls and their results.
+                if (stablePrefix && group.task().equals(context.getTaskId())
+                        && group.messages().getFirst().getRole() == Role.USER) {
+                    factPosition = messages.size();
+                }
             }
             // Avoid paying for the retrieval tool's schema until there is something to retrieve.
             var tools = limited > 0 ? withReader : standardTools;
