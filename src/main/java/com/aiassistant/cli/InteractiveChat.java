@@ -28,6 +28,7 @@ final class InteractiveChat {
     private static final String HELP = """
         Просто напишите сообщение и нажмите Enter. Для текста с начальным / используйте //.
         /new [название]    Создать и выбрать диалог
+        /new #vkr Тесты     Диалог с памятью проекта #vkr
         /conversations     Показать диалоги, включая Telegram
         /use номер         Выбрать диалог
         /rename № название Переименовать диалог
@@ -36,6 +37,8 @@ final class InteractiveChat {
         /tasks             Показать задачи текущего диалога
         /status [№|UUID]   Проверить задачу и получить ответ (по умолчанию последнюю)
         /reminders         Показать напоминания
+        /progress [страница] — журнал проекта
+        /progress done|file|decision|issue|next текст — добавить запись
         /memory [страница] Показать общую память
         /forget номер      Удалить факт с подтверждением
         /model             Показать модель, способ подключения и эмбеддинги
@@ -98,6 +101,17 @@ final class InteractiveChat {
             case "/start", "/help" -> out.println(HELP);
             case "/model" -> out.println(api.request("model", null, null).path("text").asText("Нет данных о модели."));
             case "/context" -> context(arg);
+            case "/progress" -> {
+                if (selected == null) throw new CliFailure("Выберите проектный диалог через /use или /new #vkr Разработка.");
+                String path = "conversations/" + selected + "/progress";
+                if (arg.isEmpty() || arg.matches("[0-9]{1,9}")) {
+                    if (!arg.isEmpty()) path += "?page=" + arg;
+                    out.println(selectedRequest(path, null, null).path("text").asText());
+                } else {
+                    var body = JsonNodeFactory.instance.objectNode().put("text", arg);
+                    out.println(selectedRequest(path, body, UUID.randomUUID()).path("text").asText());
+                }
+            }
             case "/cost" -> out.println(api.request(AssistantCli.costPath(arg), null, null).path("text").asText("Нет данных о расходах."));
             case "/budget" -> out.println(api.request("budget", null, null).path("text").asText("Нет данных о бюджете."));
             case "/limits" -> out.println(api.request("limits", null, null).path("text").asText("Нет данных о лимитах."));
@@ -138,7 +152,7 @@ final class InteractiveChat {
                 var page = api.request(paged("memory", offset, MemoryCommand.PAGE_SIZE), null, null);
                 var facts = new ArrayList<Fact>();
                 for (var item : page.path("items")) {
-                    facts.add(new Fact(item.path("number").asLong(), item.path("text").asText()));
+                    facts.add(new Fact(item.path("number").asLong(), item.path("text").asText(), item.path("project").asText("")));
                 }
                 out.println(MemoryCommand.list(new Page<>(facts, offset, page.path("hasMore").asBoolean())));
                 return;
@@ -147,7 +161,7 @@ final class InteractiveChat {
             String path = "memory/" + action.number();
             if (!action.confirmed()) {
                 var fact = api.request(path, null, null);
-                out.println(MemoryCommand.confirmation(new Fact(action.number(), fact.path("text").asText())));
+                out.println(MemoryCommand.confirmation(new Fact(action.number(), fact.path("text").asText(), fact.path("project").asText(""))));
                 return;
             }
             api.request(path + "/forget?confirm=true", JsonNodeFactory.instance.objectNode(), null);

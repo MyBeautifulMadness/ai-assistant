@@ -10,7 +10,11 @@ import java.util.Optional;
 import java.util.UUID;
 
 public interface MemoryService {
-    record Fact(long number, String text) {}
+    record Fact(long number, String text, String project) {
+        public Fact(long number, String text) {
+            this(number, text, "");
+        }
+    }
 
     StoredMessage append(Message message, ExecutionContext context, int messageIndex);
     List<StoredMessage> loadHistory(ExecutionContext context, long afterSequence);

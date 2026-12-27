@@ -1420,6 +1420,43 @@ class TaskChannelsIntegrationTest {
     }
 
     @Test
+    void sharesProgressAcrossProjectDialogsAndDeduplicatesUpdates(@TempDir Path root) throws Exception {
+        prepareDatabase();
+        try (var app = start(false)) {
+            var api = api(app);
+            var client = mock(TelegramClient.class);
+            var bot = bot(app, client);
+            bot.handleUpdate(701, message(TELEGRAM_USER, TELEGRAM_USER, "private", "/new #vkr Design"));
+            var update = message(TELEGRAM_USER, TELEGRAM_USER, "private", "/progress done Schema ready");
+            bot.handleUpdate(702, update);
+            bot.handleUpdate(702, update);
+            String path = "conversations/1/progress";
+            assertThat(api.request(path, null, null, false).status()).isEqualTo(401);
+            var key = UUID.randomUUID();
+            for (String kind : List.of("file", "decision", "issue", "next")) {
+                String body = json.createObjectNode().put("text", kind + " example").toString();
+                assertThat(api.request(path, body, UUID.randomUUID(), true).status()).isEqualTo(200);
+            }
+            String body = "{\"text\":\"next Release\"}";
+            assertThat(api.request(path, body, key, true).status()).isEqualTo(200);
+            assertThat(api.request(path, body, key, true).status()).isEqualTo(200);
+            assertThat(api.request(path, body.replace("Release", "Other"), key, true).status()).isEqualTo(409);
+            assertThat(api.request(path, body.replace("next", "wrong"), UUID.randomUUID(), true).status()).isEqualTo(400);
+            String output = runCli(app, root, "/new #vkr QA\n/progress\n/progress 2\n/progress done CLI check\n/exit\n", "chat");
+            assertThat(output).containsOnlyOnce("Schema ready").containsOnlyOnce("Release").contains("/progress 2");
+            bot.handleUpdate(703, message(TELEGRAM_USER, TELEGRAM_USER, "private", "/progress"));
+            verify(client).send(eq(TELEGRAM_USER), contains("CLI check"));
+            var dialogs = app.getBean(ConversationService.class);
+            long shop = dialogs.create(owner, "#shop QA").getNumber();
+            assertThat(api.request("conversations/" + shop + "/progress", null, null, true).body().path("text").asText())
+                .contains("Записей пока нет").doesNotContain("Release");
+            long plain = dialogs.create(owner, "General").getNumber();
+            assertThat(api.request("conversations/" + plain + "/progress", body, UUID.randomUUID(), true).status())
+                .isEqualTo(400);
+        }
+    }
+
+    @Test
     void managesStableNumbersAcrossChannelsAndRejectsUuids(@TempDir Path root) throws Exception {
         prepareDatabase();
         try (var app = start(false)) {
@@ -1717,7 +1754,7 @@ class TaskChannelsIntegrationTest {
             app.getBean(TaskService.class), app.getBean(TelegramTasks.class), app.getBean(ModelInfoService.class),
             app.getBean(MemoryService.class), app.getBean(BudgetController.class), app.getBean(SubscriptionMonitor.class),
             app.getBean(com.aiassistant.host.HostRecovery.class), app.getBean(com.aiassistant.context.ContextReportService.class),
-            app.getBean(CostReportService.class));
+            app.getBean(CostReportService.class), app.getBean(com.aiassistant.memory.ProjectProgress.class));
     }
 
     private JsonNode message(long from, long chat, String type, String text) {

@@ -47,18 +47,18 @@ public class JdbcMemoryService implements MemoryService {
             }
         }
         if (previousText != null) validateText(previousText);
-        history.requireTask(context);
+        String project = projectFor(context);
         var vector = embed(text, context);
         var owner = context.getOwnerId();
         // Serialize decisions across chats only after the external embedding request.
         db.queryForObject("SELECT id FROM owners WHERE id = ? FOR UPDATE", UUID.class, owner);
         record Match(UUID id, String text) {}
         var matches = db.query("""
-            SELECT id, text FROM memory_entries WHERE owner_id = ? AND
+            SELECT id, text FROM memory_entries WHERE owner_id = ? AND project_key = ? AND
               (fact_key = ? OR (text = ? AND (fact_key IS NULL OR CAST(? AS text) IS NULL)))
             ORDER BY fact_key NULLS LAST, memory_number LIMIT 2 FOR UPDATE
             """, (rs, row) -> new Match(rs.getObject(1, UUID.class), rs.getString(2)),
-            owner, key, previousText == null ? text : previousText, key);
+            owner, project, key, previousText == null ? text : previousText, key);
         if (previousText != null && (matches.size() != 1 || !previousText.equals(matches.getFirst().text()))) {
             throw new ContractException(new ErrorInfo(ErrorCode.CONFLICT, "Stored fact changed or ambiguous", false));
         }
@@ -72,17 +72,17 @@ public class JdbcMemoryService implements MemoryService {
                 context.getConversationId(), context.getTaskId(), owner, matches.getFirst().id());
         }
         return db.queryForObject("""
-            INSERT INTO memory_entries (id, owner_id, source_conversation_id, source_task_id, text, embedding_model, embedding, fact_key)
-            VALUES (?, ?, ?, ?, ?, ?, CAST(? AS vector), ?)
+            INSERT INTO memory_entries (id, owner_id, source_conversation_id, source_task_id, text, embedding_model, embedding, fact_key, project_key)
+            VALUES (?, ?, ?, ?, ?, ?, CAST(? AS vector), ?, ?)
             RETURNING id, owner_id, source_conversation_id, source_task_id, text, created_at, fact_key
             """, (rs, row) -> entry(rs), UUID.randomUUID(), owner, context.getConversationId(),
-            context.getTaskId(), text, vector.model(), vector.literal(), key);
+            context.getTaskId(), text, vector.model(), vector.literal(), key, project);
     }
 
     @Override
     public List<MemoryHit> retrieve(MemoryQuery query, ExecutionContext context) {
         validateText(query.getText());
-        history.requireTask(context);
+        String project = projectFor(context);
         Vector vector;
         try {
             vector = embed(query.getText(), context);
@@ -104,13 +104,14 @@ public class JdbcMemoryService implements MemoryService {
                    + (SELECT count(*) FROM unnest(q.words) w WHERE w = ANY(search_words))::float8
                      / greatest(1, cardinality(q.words)) AS score
             FROM memory_entries m CROSS JOIN q
-            WHERE owner_id = ? AND (embedding_model = q.model OR search_words && q.words)
+            WHERE owner_id = ? AND project_key = ? AND (embedding_model = q.model OR search_words && q.words)
             """;
         var args = new java.util.ArrayList<Object>();
         args.add(query.getText());
         args.add(vector == null ? null : vector.model());
         args.add(vector == null ? null : vector.literal());
         args.add(context.getOwnerId());
+        args.add(project);
         if (query.getScope() == MemoryScope.CONVERSATION) {
             sql += " AND source_conversation_id = ?";
             args.add(context.getConversationId());
@@ -120,20 +121,26 @@ public class JdbcMemoryService implements MemoryService {
             rs.getDouble("score")), args.toArray());
     }
 
+    private String projectFor(ExecutionContext context) {
+        history.requireTask(context);
+        return db.queryForObject("SELECT project_key FROM conversations WHERE id = ? AND owner_id = ?",
+            String.class, context.getConversationId(), context.getOwnerId());
+    }
+
     @Override
     public Page<Fact> facts(UUID owner, PageRequest page) {
         var rows = db.query("""
-            SELECT memory_number, text FROM memory_entries WHERE owner_id = ?
+            SELECT memory_number, text, project_key FROM memory_entries WHERE owner_id = ?
             ORDER BY memory_number DESC LIMIT ? OFFSET ?
-            """, (rs, row) -> new Fact(rs.getLong(1), rs.getString(2)), owner, page.getLimit() + 1, page.getOffset());
+            """, (rs, row) -> new Fact(rs.getLong(1), rs.getString(2), rs.getString(3)), owner, page.getLimit() + 1, page.getOffset());
         boolean more = rows.size() > page.getLimit();
         return new Page<>(more ? rows.subList(0, page.getLimit()) : rows, page.getOffset(), more);
     }
 
     @Override
     public Fact fact(UUID owner, long number) {
-        return db.query("SELECT text FROM memory_entries WHERE owner_id = ? AND memory_number = ?",
-            (rs, row) -> new Fact(number, rs.getString(1)), owner, number)
+        return db.query("SELECT text, project_key FROM memory_entries WHERE owner_id = ? AND memory_number = ?",
+            (rs, row) -> new Fact(number, rs.getString(1), rs.getString(2)), owner, number)
             .stream().findFirst().orElseThrow(JdbcMemoryService::notFound);
     }
 

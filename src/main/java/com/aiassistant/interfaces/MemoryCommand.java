@@ -35,14 +35,14 @@ public record MemoryCommand(long number, boolean confirmed) {
             ? "В общей памяти пока нет фактов." : "На этой странице нет фактов. Вернуться → /memory";
         var result = new StringBuilder("Общая память");
         for (var fact : page.getItems()) {
-            result.append("\n№").append(fact.number()).append(" · ").append(display(fact.text()));
+            result.append("\n№").append(fact.number()).append(" · ").append(display(fact));
         }
         if (page.isHasMore()) result.append("\nДальше → /memory ").append(page.getOffset() / PAGE_SIZE + 2);
         return result.append("\nУдалить факт → /forget ").append(page.getItems().getFirst().number()).toString();
     }
 
     public static String confirmation(Fact fact) {
-        return "Удалить из общей памяти факт №" + fact.number() + " «" + display(fact.text())
+        return "Удалить из общей памяти факт №" + fact.number() + " «" + display(fact)
             + "»?\nИстория диалогов сохранится.\nДля подтверждения введите /forget " + fact.number() + " да";
     }
 
@@ -50,7 +50,8 @@ public record MemoryCommand(long number, boolean confirmed) {
         return "Факт №" + number + " удалён из общей памяти.";
     }
 
-    private static String display(String value) {
+    private static String display(Fact fact) {
+        String value = fact.project().isEmpty() ? fact.text() : "#" + fact.project() + " · " + fact.text();
         return value.replaceAll("[\\p{Cntrl}\\p{Zl}\\p{Zp}]+", " ");
     }
 }

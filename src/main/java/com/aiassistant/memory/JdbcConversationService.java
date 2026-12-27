@@ -18,6 +18,7 @@ import org.springframework.transaction.annotation.Transactional;
 
 import java.time.OffsetDateTime;
 import java.util.List;
+import java.util.Locale;
 import java.util.UUID;
 
 @Service
@@ -45,10 +46,21 @@ class JdbcConversationService implements ConversationService {
     public Conversation create(UUID ownerId, String title) {
         UUID workspace = owner.workspaceFor(ownerId)
             .orElseThrow(() -> error(ErrorCode.NOT_FOUND, "Workspace not found"));
+        String name = validTitle(title);
+        String project = projectKey(name);
         return db.queryForObject("""
-            INSERT INTO conversations (id, owner_id, workspace_id, title) VALUES (?, ?, ?, ?)
+            INSERT INTO conversations (id, owner_id, workspace_id, title, project_key) VALUES (?, ?, ?, ?, ?)
             RETURNING id, owner_id, dialog_number, title, created_at
-            """, CONVERSATION, UUID.randomUUID(), ownerId, workspace, validTitle(title));
+            """, CONVERSATION, UUID.randomUUID(), ownerId, workspace, name, project);
+    }
+
+    private static String projectKey(String name) {
+        if (!name.startsWith("#")) return "";
+        String tag = name.substring(1).split("\\s+", 2)[0].toLowerCase(Locale.ROOT);
+        if (!tag.matches("[a-zа-яё0-9_-]{1,48}")) {
+            throw error(ErrorCode.INVALID_ARGUMENT, "Метка проекта должна содержать 1–48 букв, цифр, дефисов или подчёркиваний.");
+        }
+        return tag;
     }
 
     @Override
@@ -68,10 +80,18 @@ class JdbcConversationService implements ConversationService {
 
     @Override
     public Conversation rename(UUID ownerId, long number, String title) {
+        String project = db.queryForList("""
+            SELECT project_key FROM conversations WHERE owner_id = ? AND dialog_number = ? AND deleted_at IS NULL
+            """, String.class, ownerId, number).stream().findFirst().orElseThrow(JdbcConversationService::notFound);
+        String name = validTitle(title);
+        if (!project.isEmpty() && !name.startsWith("#")) name = validTitle("#" + project + " " + name);
+        if (!project.equals(projectKey(name))) {
+            throw error(ErrorCode.INVALID_ARGUMENT, "Чтобы сменить проект, создайте новый диалог через /new.");
+        }
         return db.query("""
             UPDATE conversations SET title = ? WHERE owner_id = ? AND dialog_number = ? AND deleted_at IS NULL
             RETURNING *
-            """, CONVERSATION, validTitle(title), ownerId, number).stream().findFirst()
+            """, CONVERSATION, name, ownerId, number).stream().findFirst()
             .orElseThrow(JdbcConversationService::notFound);
     }
 

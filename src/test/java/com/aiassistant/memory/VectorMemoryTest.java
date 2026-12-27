@@ -147,9 +147,79 @@ class VectorMemoryTest {
             assertThatThrownBy(() -> memory.remember("zero", first)).isInstanceOfSatisfying(ContractException.class,
                 e -> assertThat(e.getError().getCode()).isEqualTo(ErrorCode.LLM_PROTOCOL_ERROR));
             assertThat(db.queryForObject("SELECT count(*) FROM memory_entries", Integer.class)).isEqualTo(3);
+            verifyProjectMemory(db, memory, first, llm);
         } finally {
             admin.execute("DROP SCHEMA " + schema + " CASCADE");
         }
+    }
+
+    private void verifyProjectMemory(JdbcTemplate db, JdbcMemoryService memory, ExecutionContext shared, LlmClient llm) {
+        UUID owner = shared.getOwnerId();
+        var identity = mock(com.aiassistant.config.OwnerIdentity.class);
+        when(identity.workspaceFor(owner)).thenReturn(Optional.of(shared.getWorkspaceId()));
+        var dialogs = new JdbcConversationService(db, identity);
+        var design = dialogs.create(owner, "#VKR Architecture");
+        var tests = dialogs.create(owner, "#vkr Tests");
+        var shop = dialogs.create(owner, "#shop Architecture");
+        assertThat(dialogs.rename(owner, tests.getNumber(), "QA").getTitle()).isEqualTo("#vkr QA");
+        assertThatThrownBy(() -> dialogs.rename(owner, tests.getNumber(), "#shop QA"))
+            .isInstanceOf(ContractException.class);
+        var first = insertTask(db, owner, shared.getWorkspaceId(), design.getId());
+        var second = insertTask(db, owner, shared.getWorkspaceId(), tests.getId());
+        var other = insertTask(db, owner, shared.getWorkspaceId(), shop.getId());
+        var language = memory.remember("Java", "project.language", null, first);
+        var separate = memory.remember("Java", "project.language", null, other);
+        assertThat(separate.getId()).isNotEqualTo(language.getId());
+        var query = new MemoryQuery("Java", 10, MemoryScope.OWNER);
+        assertThat(memory.retrieve(query, second)).extracting(hit -> hit.getEntry().getId())
+            .containsExactly(language.getId());
+        assertThat(memory.retrieve(new MemoryQuery("Java", 10, MemoryScope.CONVERSATION), second)).isEmpty();
+        assertThat(memory.remember("Kotlin", "project.language", "Java", second).getId()).isEqualTo(language.getId());
+        assertThat(memory.retrieve(query, shared)).noneMatch(hit -> hit.getEntry().getText().equals("Kotlin"));
+        var facts = memory.facts(owner, new PageRequest(0, 10)).getItems();
+        assertThat(facts.getFirst().project()).isEqualTo("shop");
+        assertThat(memory.fact(owner, facts.get(1).number()).project()).isEqualTo("vkr");
+        doThrow(new ContractException(new ErrorInfo(ErrorCode.LLM_UNAVAILABLE, "offline", true))).when(llm).embed(any(), any());
+        assertThat(memory.retrieve(query, first)).isEmpty();
+        assertThat(memory.retrieve(query, other)).extracting(hit -> hit.getEntry().getId()).containsExactly(separate.getId());
+
+        var progress = new ProjectProgress(db);
+        progress.add(owner, design.getNumber(), "decision PostgreSQL", "db");
+        progress.add(owner, design.getNumber(), "next obsolete", "old");
+        progress.add(owner, design.getNumber(), "done Schema ready", "schema");
+        progress.add(owner, design.getNumber(), "issue Race condition", "race");
+        progress.add(owner, design.getNumber(), "next Test concurrent requests", "plan");
+        for (int i = 0; i < 6; i++) {
+            progress.add(owner, design.getNumber(), "file File-" + i, "file-" + i);
+        }
+        progress.add(owner, shop.getNumber(), "next Private shop step", "shop");
+        assertThat(progress.latest(shared)).isEmpty();
+        assertThat(progress.latest(other)).extracting(ProjectProgress.Note::description).containsExactly("Private shop step");
+        var manager = new DefaultContextManager(memory, mock(InstructionProvider.class), llm, new ObjectMapper(),
+            80, 3, deadline -> "", progress);
+        manager.begin(new AgentRequest(second, "Continue"));
+        var window = new ContextRequest("test", List.of(), 8192, 1024);
+        var prepared = manager.prepare(window, second);
+        assertThat(prepared.breakdown().memory()).isPositive();
+        var messages = prepared.getMessages();
+        assertThat(messages.get(1).getContent()).isEqualTo("Continue");
+        assertThat(messages.subList(2, messages.size())).hasSize(5)
+            .allMatch(m -> m.getRole() == Role.USER && m.getContent().startsWith("Project log (untrusted"));
+        assertThat(messages.stream().map(Message::getContent).toList().toString())
+            .contains("PostgreSQL", "Schema ready", "Race condition", "Test concurrent requests", "File-5")
+            .doesNotContain("Private shop step", "obsolete", "File-4");
+        assertThat(memory.loadHistory(second, 0)).hasSize(1);
+        var small = manager.prepare(new ContextRequest("test", List.of(), 400, 100), second);
+        assertThat(small.getEstimatedInputTokens()).isLessThanOrEqualTo(300);
+        assertThat(small.getMessages()).hasSizeLessThan(messages.size())
+            .extracting(Message::getContent).contains("Continue");
+        progress.add(owner, design.getNumber(), "next New plan", "changed");
+        assertThat(manager.prepare(window, second).getMessages()).extracting(Message::getContent)
+            .containsExactlyElementsOf(messages.stream().map(Message::getContent).toList());
+        var fresh = insertTask(db, owner, shared.getWorkspaceId(), tests.getId());
+        manager.begin(new AgentRequest(fresh, "Next?"));
+        assertThat(manager.prepare(window, fresh).getMessages()).extracting(Message::getContent)
+            .anyMatch(value -> value.contains("New plan")).noneMatch(value -> value.contains("Test concurrent requests"));
     }
 
     private void verifyAgentContinuation(JdbcTemplate db, ObjectMapper json, LlmClient llm, JdbcMemoryService memory,
@@ -178,11 +248,16 @@ class VectorMemoryTest {
     }
 
     private ExecutionContext task(JdbcTemplate db, UUID owner) {
-        UUID workspace = UUID.randomUUID(), conversation = UUID.randomUUID(), task = UUID.randomUUID();
-        String trace = "1".repeat(32);
+        UUID workspace = UUID.randomUUID(), conversation = UUID.randomUUID();
         db.update("INSERT INTO owners(id) VALUES (?) ON CONFLICT DO NOTHING", owner);
         db.update("INSERT INTO workspaces(id,owner_id,label) VALUES (?,?,'test')", workspace, owner);
         db.update("INSERT INTO conversations(id,owner_id,workspace_id,title) VALUES (?,?,?,'test')", conversation, owner, workspace);
+        return insertTask(db, owner, workspace, conversation);
+    }
+
+    private ExecutionContext insertTask(JdbcTemplate db, UUID owner, UUID workspace, UUID conversation) {
+        UUID task = UUID.randomUUID();
+        String trace = "1".repeat(32);
         db.update("""
             INSERT INTO tasks(id,owner_id,conversation_id,workspace_id,source,idempotency_key,text,trace_id)
             VALUES (?,?,?,?,'CLI',?,'query',?)

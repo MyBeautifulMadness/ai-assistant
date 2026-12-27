@@ -9,6 +9,7 @@ import com.aiassistant.contracts.common.PageRequest;
 import com.aiassistant.contracts.memory.Conversation;
 import com.aiassistant.contracts.memory.ConversationService;
 import com.aiassistant.contracts.memory.MemoryService;
+import com.aiassistant.memory.ProjectProgress;
 import com.aiassistant.contracts.task.TaskService;
 import com.aiassistant.contracts.task.TaskStatus;
 import com.aiassistant.contracts.task.TaskView;
@@ -44,9 +45,12 @@ class TelegramBot {
         /budget — расходы, резерв владельца и темп фоновой работы
         /limits — остаток подписки Codex на 5 часов и неделю
         /host — состояние сервисов после сна
+        /progress [страница] — журнал проекта
+        /progress done|file|decision|issue|next текст — добавить запись
         /memory [страница] — факты из общей памяти
         /forget номер — удалить факт с подтверждением
         /new [название] — создать и выбрать диалог
+        /new #vkr Тесты — диалог с памятью проекта #vkr
         /conversations — список диалогов
         /use номер — выбрать диалог
         /rename номер название — переименовать диалог
@@ -63,6 +67,7 @@ class TelegramBot {
     private final TelegramTasks telegram;
     private final ModelInfoService models;
     private final MemoryService memory;
+    private final ProjectProgress progress;
     private final BudgetController budget;
     private final SubscriptionMonitor subscription;
     private final HostRecovery host;
@@ -78,7 +83,9 @@ class TelegramBot {
 
     TelegramBot(TelegramClient client, OwnerIdentity identity, ConversationService conversations, TaskService tasks,
             TelegramTasks telegram, ModelInfoService models, MemoryService memory, BudgetController budget,
-            SubscriptionMonitor subscription, HostRecovery host, ContextReportService contextReports, CostReportService costReports) {
+            SubscriptionMonitor subscription, HostRecovery host, ContextReportService contextReports, CostReportService costReports,
+            ProjectProgress progress) {
+        this.progress = progress;
         this.costReports = costReports;
         this.contextReports = contextReports;
         this.host = host;
@@ -172,7 +179,7 @@ class TelegramBot {
                     }
                     return;
                 }
-                reply = command(input);
+                reply = command(input, update);
             } catch (ContractException e) {
                 reply = e.getError().getMessage();
             } catch (IllegalArgumentException e) {
@@ -217,13 +224,20 @@ class TelegramBot {
         }
     }
 
-    private String command(String text) {
+    private String command(String text, long update) {
         var parts = text.strip().split("\\s+", 2);
         String arg = parts.length == 2 ? parts[1] : "";
         return switch (parts[0]) {
             case "/start", "/help" -> HELP;
             case "/model" -> models.current().getText();
             case "/context" -> context(arg);
+            case "/progress" -> {
+                Long number = telegram.selectedNumber(owner);
+                if (number == null) yield "Выберите проектный диалог через /use или /new #vkr Разработка.";
+                if (arg.isEmpty()) yield progress.report(owner, number, 1);
+                if (arg.matches("[0-9]{1,9}")) yield progress.report(owner, number, Integer.parseInt(arg));
+                yield progress.add(owner, number, arg, "telegram:" + update);
+            }
             case "/cost" -> costReports.report(arg).getText();
             case "/budget" -> budget.status().getText();
             case "/limits" -> subscription.current().getText();

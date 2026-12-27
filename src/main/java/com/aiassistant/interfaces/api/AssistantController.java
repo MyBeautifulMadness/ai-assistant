@@ -11,6 +11,7 @@ import com.aiassistant.contracts.common.PageRequest;
 import com.aiassistant.contracts.memory.Conversation;
 import com.aiassistant.contracts.memory.ConversationService;
 import com.aiassistant.contracts.memory.MemoryService;
+import com.aiassistant.memory.ProjectProgress;
 import com.aiassistant.contracts.reminder.Reminder;
 import com.aiassistant.contracts.reminder.ReminderService;
 import com.aiassistant.contracts.task.Channel;
@@ -49,6 +50,7 @@ class AssistantController {
     private final ReminderService reminders;
     private final ModelInfoService models;
     private final MemoryService memory;
+    private final ProjectProgress progress;
     private final BudgetController budget;
     private final SubscriptionMonitor subscription;
     private final HostRecovery host;
@@ -57,7 +59,9 @@ class AssistantController {
 
     AssistantController(ConversationService conversations, TaskService tasks, ReminderService reminders,
             ModelInfoService models, MemoryService memory, BudgetController budget, SubscriptionMonitor subscription,
-            HostRecovery host, ContextReportService contextReports, CostReportService costReports) {
+            HostRecovery host, ContextReportService contextReports, CostReportService costReports,
+            ProjectProgress progress) {
+        this.progress = progress;
         this.costReports = costReports;
         this.contextReports = contextReports;
         this.host = host;
@@ -98,6 +102,20 @@ class AssistantController {
     @GetMapping("/host")
     HostRecovery.Report host() {
         return host.status();
+    }
+
+    @GetMapping("/conversations/{number}/progress")
+    Map<String, String> progress(@AuthenticationPrincipal UUID owner, @PathVariable long number,
+            @RequestParam(defaultValue = "1") int page) {
+        return Map.of("text", progress.report(owner, number, page));
+    }
+
+    record ProgressBody(String text) {}
+
+    @PostMapping("/conversations/{number}/progress")
+    Map<String, String> addProgress(@AuthenticationPrincipal UUID owner, @PathVariable long number,
+            @RequestHeader("Idempotency-Key") UUID key, @RequestBody ProgressBody body) {
+        return Map.of("text", progress.add(owner, number, body.text(), "cli:" + key));
     }
 
     @GetMapping("/memory")

@@ -201,7 +201,7 @@ class DefaultContextManagerTest {
         when(calibration.forModel(eq(route), anyString())).thenReturn(ContextBreakdown.Calibration.COLD,
                 new ContextBreakdown.Calibration(1000, 8, 8, 45, "v2/test"));
         var managed = new DefaultContextManager(history, mock(InstructionProvider.class), llm, json,
-                80, 3, models, new ToolResultLimiter(json, 4096), true, calibration);
+                80, 3, models, new ToolResultLimiter(json, 4096), true, calibration, null);
         managed.begin(new com.aiassistant.contracts.agent.AgentRequest(ctx, "question"));
         when(history.loadHistory(ctx, 0)).thenReturn(List.of(row(ctx.getTaskId(), 1, message("question ".repeat(500)))));
         var first = managed.prepare(new ContextRequest("chat", List.of(), 2000, 100), ctx).breakdown();
