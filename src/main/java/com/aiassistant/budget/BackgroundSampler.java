@@ -67,8 +67,9 @@ class BackgroundSampler {
                         AND status='QUEUED' AND pause_reason='LLM_UNAVAILABLE'),
                     EXISTS (SELECT 1 FROM tasks t WHERE source='BACKGROUND' AND status IN ('QUEUED','RUNNING')
                             AND NOT EXISTS (SELECT 1 FROM project_task_links l WHERE l.task_id=t.id))
-                    OR EXISTS (SELECT 1 FROM project_dispatchable WHERE owner_id=? AND lower(repository)=lower(?)
-                            AND last_success_at>=?),
+                    OR EXISTS (SELECT 1 FROM project_dispatchable q WHERE owner_id=? AND lower(repository)=lower(?)
+                            AND last_success_at>=? AND NOT EXISTS (SELECT 1 FROM project_task_links l
+                                WHERE l.task_id=q.task_id AND l.rereview_of IS NOT NULL)),
                     EXISTS (SELECT 1 FROM tasks WHERE source<>'BACKGROUND' AND status IN ('QUEUED','RUNNING'))
                 ON CONFLICT DO NOTHING
                 """, LocalDate.ofInstant(now, zone), slot, healthy, project.owner(), project.repository(),

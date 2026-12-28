@@ -104,27 +104,95 @@ class AnalysisDocumentTest {
     }
 
     @Test
-    void reviewsRejectAmbiguousAnswersAndBlockOnAnyCorrection() {
+    void reviewsRejectAmbiguousAnswersAndBlockOnlyOnRequiredCorrections() {
         var first = """
-                {"n":1,"reason":"Проверяется код выхода","fix":""}
+                {"n":1,"reason":"Проверяется код выхода","blockers":[],"advice":["Показать лог"]}
                 """;
         var second = """
-                {"n":2,"reason":"Отрицательный тест пропущен","fix":"Проверить тайм-аут"}
+                {"n":2,"reason":"Отрицательный тест пропущен","blockers":[
+                 {"kind":"MISSING","requirement":"Остановка","fix":"Проверить тайм-аут"},
+                 {"kind":"UNTESTABLE","requirement":"Остановка","fix":"Проверить код выхода"}],"advice":[]}
                 """;
         String template = "{\"globalFix\":\"\",\"checks\":[%s,%s]}";
-        var review = PlanReview.parse(json, template.formatted(first, second), 2);
+        var criteria = input().at("/issue/criteria");
+        var review = PlanReview.parse(json, template.formatted(first, second), criteria);
         assertThat(review.passed()).isFalse();
+        assertThat(review.blockers()).isEqualTo(2);
+        assertThat(review.recommendations()).isOne();
+        assertThat(PlanRevision.feedback(review.report()).toString()).contains("тайм-аут", "код выхода").doesNotContain("Показать лог");
         assertThat(review.details()).contains("К2", "тайм-аут");
         var approved = template.formatted(first, first.replace(":1", ":2"));
-        assertThat(PlanReview.parse(json, approved, 2).passed()).isTrue();
-        assertThat(PlanReview.parse(json, approved.replace("\"globalFix\":\"\"", "\"globalFix\":\"Выход за рамки\""), 2)
+        var advisory = PlanReview.parse(json, approved, criteria);
+        assertThat(advisory.passed()).isTrue();
+        assertThat(advisory.details()).contains("Рекомендация", "Показать лог");
+        assertThat(PlanReview.parse(json, approved.replace("\"globalFix\":\"\"", "\"globalFix\":\"Выход за рамки\""), criteria)
                 .passed()).isFalse();
         for (String invalid : java.util.List.of(template.formatted(first, first), approved + " {}",
-                approved.replace("\"fix\":\"\"", "\"other\":\"\""), approved.replace(":2", ":3"),
-                approved.replace("\"fix\":\"\"", "\"fix\":\"\", \"fix\":\"\""))) {
-            assertThatThrownBy(() -> PlanReview.parse(json, invalid, 2)).isInstanceOf(ContractException.class);
+                approved.replace("blockers", "unknown"), approved.replace(":2", ":3"),
+                approved.replace("\"blockers\":[]", "\"blockers\":null"),
+                approved.replace("\"blockers\":[]", "\"blockers\":[\"Показать лог\"]"),
+                approved.replace("\"blockers\":[]", "\"blockers\":[], \"blockers\":[]"))) {
+            assertThatThrownBy(() -> PlanReview.parse(json, invalid, criteria)).isInstanceOf(ContractException.class);
         }
-        assertThatThrownBy(() -> PlanReview.parse(json, approved, 3)).isInstanceOf(ContractException.class);
+        assertThatThrownBy(() -> PlanReview.parse(json, template.formatted(first, second.replace("Остановка", "Путь")), criteria))
+                .isInstanceOf(ContractException.class);
+        assertThatThrownBy(() -> PlanReview.parse(json, template.formatted(first, second.replace("MISSING", "STYLE")), criteria))
+                .isInstanceOf(ContractException.class);
+        var extra = json.createArrayNode().addAll((com.fasterxml.jackson.databind.node.ArrayNode) criteria);
+        extra.addObject().put("text", "Пауза");
+        assertThatThrownBy(() -> PlanReview.parse(json, approved, extra))
+                .isInstanceOf(ContractException.class);
+    }
+
+    @Test
+    void distinguishesG01ThresholdFromOptionalCoverageExamplesWithoutRegradingHistory() throws Exception {
+        var criteria = json.readTree("""
+                [{"text":"Проходной порог — 70% и отсутствие падения относительно целевой ветки."}]
+                """);
+        var current = """
+                {"globalFix":"","checks":[{"n":1,"reason":"Шаг 6 сравнивает доли, включая 69/100 при базе 69/100.",
+                "blockers":[],"advice":["Добавить разные знаменатели 159/200 и 162/200."]}]}
+                """;
+        assertThat(PlanReview.parse(json, current, criteria).passed()).isTrue();
+        var previous = current.replace("\"blockers\":[]", "\"blockers\":[\"Добавить проверку разных знаменателей\"]");
+        assertThat(PlanReview.validate(json.readTree(previous), 1).passed()).isFalse();
+        assertThatThrownBy(() -> PlanReview.parse(json, previous, criteria)).isInstanceOf(ContractException.class);
+        var missing = """
+                {"globalFix":"","checks":[{"n":1,"reason":"Обе причины отказа проверяются только вместе",
+                "blockers":[{"kind":"UNTESTABLE","requirement":"Проходной порог — 70%",
+                "fix":"Проверить отказ при равных 69% отдельно от регрессии"}],"advice":[]}]}
+                """;
+        assertThat(PlanReview.parse(json, missing, criteria).passed()).isFalse();
+        assertThatThrownBy(() -> PlanReview.parse(json, missing.replace("Проходной порог — 70%", "обязательно 159/200"), criteria))
+                .isInstanceOf(ContractException.class);
+    }
+
+    @Test
+    void targetedRevisionKeepsEveryOtherCheckAndAllStepsAndReadsHistoricalReviews() throws Exception {
+        var prior = """
+                {"checks":[{"n":1,"reason":"Путь","fix":"Уточнить шаг"},
+                           {"n":2,"reason":"Стоп","fix":"Проверить тайм-аут"}],"globalFix":"Общее"}
+                """;
+        assertThatThrownBy(() -> PlanReview.parse(json, prior, input().at("/issue/criteria"))).isInstanceOf(ContractException.class);
+        var old = PlanReview.validate(json.readTree(prior), 2);
+        assertThat(old.blockers()).isEqualTo(3);
+        var input = input();
+        var original = ready();
+        input.set("plan", original);
+        input.set("feedback", PlanRevision.feedback(old.report(), 2));
+        assertThat(input.path("feedback").toString()).contains("тайм-аут").doesNotContain("Общее", "Уточнить");
+        var patch = """
+                {"checks":[{"n":2,"test":"Зависание","expected":"Отказ через 30 с"}],"steps":[]}
+                """;
+        var result = PlanRevision.apply(json, patch, input);
+        assertThat(result.report().path("steps")).isEqualTo(original.path("steps"));
+        assertThat(result.report().at("/checks/0")).isEqualTo(original.at("/checks/0"));
+        assertThat(result.report().at("/checks/1/expected").asText()).isEqualTo("Отказ через 30 с");
+        for (String invalid : java.util.List.of(patch.replace(":2", ":1"),
+                patch.replace("[]", "[{\"step\":2,\"text\":\"Заменить шаг\"}]"))) {
+            assertThatThrownBy(() -> PlanRevision.apply(json, invalid, input)).isInstanceOf(ContractException.class);
+        }
+        assertThatThrownBy(() -> PlanRevision.feedback(old.report(), 3)).isInstanceOf(ContractException.class);
     }
 
     @Test

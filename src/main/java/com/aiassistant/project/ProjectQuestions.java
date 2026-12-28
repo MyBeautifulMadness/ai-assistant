@@ -115,7 +115,8 @@ public class ProjectQuestions {
             if (changed != 1) return "Этот вопрос уже закрыт.";
             if (item.escalation()) {
                 return "Решение сохранено · задача №" + item.number()
-                        + ". Автоматические попытки закончились. Для продолжения нужно новое одобрение.";
+                        + ". Автоматические попытки закончились. Для нового анализа нужно новое одобрение. "
+                        + "Доступные правки · /review " + item.number();
             }
             int left = db.queryForObject("""
                     SELECT count(*) FROM project_questions WHERE task_id=(SELECT task_id FROM project_questions WHERE id=?)

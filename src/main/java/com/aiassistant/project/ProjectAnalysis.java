@@ -41,6 +41,7 @@ public class ProjectAnalysis {
             Применяй подходящие методики sources.skills при планировании. Приведи ссылки на применимые
             SKILL.md в references. Проверки должны выявлять дефект, укажи отрицательный пример, условия отказа
             и измеримое ожидание. Если есть клиент Godot, опиши проверку покрытия непосещённых строк клиента.
+            Для составных требований изолируй каждую причину отказа при выполнении остальных условий.
             Учитывай answers как решения владельца. Разделяй факты и проектные предложения.
             Не объявляй выполненными разработку и тесты. Не расширяй границы одобренной задачи.
             Если для реализации нужно решение человека, при round < 2 верни только
@@ -91,7 +92,7 @@ public class ProjectAnalysis {
     public record Outcome(AgentResult result, JsonNode sources, AnalysisDocument document, PlanReview review) {}
 
     public Optional<Outcome> runIfLinked(ExecutionContext context) {
-        if (context.workload() != ExecutionContext.Workload.BACKGROUND) return Optional.empty();
+        boolean manual = context.workload() == ExecutionContext.Workload.OWNER;
         UUID task = context.getTaskId();
         boolean linked = Boolean.TRUE.equals(db.queryForObject("""
                 SELECT EXISTS (SELECT 1 FROM project_task_links WHERE task_id=?)
@@ -107,19 +108,23 @@ public class ProjectAnalysis {
                       ORDER BY x.id),'[]'::jsonb)::text FROM project_task_links l JOIN project_questions x
                       ON x.task_id=l.task_id WHERE l.project_id=q.project_id AND l.number=q.number
                       AND l.revision=q.revision AND (l.decision_version=q.decision_version OR
-                          (l.rework_round=2 AND l.stage='PLAN_REVISION' AND
+                          (l.rework_round>=2 AND l.stage='PLAN_REVISION' AND
                            l.decision_version=q.decision_version-2 AND NOT x.options @> jsonb_build_array(x.answer)))
-                      AND x.answer IS NOT NULL) AS answers,
+                      AND x.answer IS NOT NULL
+                      AND (job.rereview_of IS NULL OR x.answered_at<=a.created_at)) AS answers,
                    q.stage,q.author_model,a.report::text,a.sources::text,
-                   q.rework_round, prior.report::text
+                   q.rework_round, prior.report::text, prior.target_criterion
                 FROM project_dispatchable q JOIN project_backlog b USING (project_id,number,revision)
                 JOIN github_projects p ON p.id=q.project_id JOIN tasks t ON t.id=q.task_id
+                JOIN project_task_links job ON job.task_id=q.task_id
                 LEFT JOIN project_analyses a ON a.task_id=q.analysis_id
                 LEFT JOIN project_task_links author ON author.task_id=a.task_id
                 LEFT JOIN project_plan_reviews prior ON prior.task_id=CASE WHEN q.stage='PLAN_REVISION'
                     THEN q.feedback_id ELSE author.revision_of END
                 WHERE q.task_id=? AND q.owner_id=? AND lower(q.repository)=lower(?) AND q.last_success_at>=?
-                    AND q.status='RUNNING' AND t.source='BACKGROUND' AND t.conversation_id=?
+                    AND q.status='RUNNING' AND t.conversation_id=? AND (job.rereview_of IS NOT NULL)=?
+                    AND ((t.source='BACKGROUND' AND job.rereview_of IS NULL)
+                      OR (t.source IN ('CLI','TELEGRAM') AND job.rereview_of IS NOT NULL AND q.stage='PLAN_REVIEW'))
                 """, (rs, i) -> {
             var input = json.createObjectNode().put("repository", window.repository()).put("number", rs.getInt(1))
                     .put("revision", rs.getInt(2)).put("round", rs.getInt(3));
@@ -129,17 +134,21 @@ public class ProjectAnalysis {
             if (!"ANALYSIS".equals(stage)) {
                 if (rs.getInt(12) > 0) {
                     if (rs.getString(13) == null) throw AnalysisDocument.invalid();
-                    input.set("PLAN_REVISION".equals(stage) ? "feedback" : "earlierFixes",
-                            PlanRevision.feedback(decode(rs.getString(13))));
+                    var previous = decode(rs.getString(13));
+                    Integer target = rs.getObject(14, Integer.class);
+                    if ((rs.getInt(12) == 3) != (target != null)) throw AnalysisDocument.invalid();
+                    // Restrict the author, never the independent reviewer.
+                    if ("PLAN_REVISION".equals(stage)) input.set("feedback", PlanRevision.feedback(previous, target));
+                    else input.set("earlierFixes", PlanRevision.feedback(previous));
                 }
                 input.set("plan", decode(rs.getString(10)));
                 input.set("sources", decode(rs.getString(11)));
             } else if (rs.getString(6) != null) input.set("sources", decode(rs.getString(6)));
             return new Input(rs.getLong(4), input, PlanRouting.planPurpose(stage, rs.getString(9)));
-        }, task, context.getOwnerId(), window.repository(), window.freshSince(Instant.now()), context.getConversationId());
+        }, task, context.getOwnerId(), window.repository(), window.freshSince(Instant.now()), context.getConversationId(), manual);
         if (rows.isEmpty()) throw postponed();
         var row = rows.getFirst();
-        if (!admission.check(row.purpose()).ready()) throw postponed();
+        if (manual ? !admission.routesAvailable() : !admission.check(row.purpose()).ready()) throw postponed();
         var input = row.data();
         if (!input.has("sources")) {
             if (input.path("round").asInt() != 0) throw AnalysisDocument.invalid();
@@ -152,11 +161,11 @@ public class ProjectAnalysis {
                 || json.valueToTree(messages).toString().getBytes(StandardCharsets.UTF_8).length > 64000) {
             throw new ContractException(new ErrorInfo(ErrorCode.CONTEXT_OVERFLOW, "Analysis exceeds context", false));
         }
-        if (window.waitReason(Instant.now()) != null || !Boolean.TRUE.equals(db.queryForObject("""
+        if ((!manual && window.waitReason(Instant.now()) != null) || !Boolean.TRUE.equals(db.queryForObject("""
                 SELECT EXISTS (SELECT 1 FROM project_dispatchable WHERE task_id=? AND status='RUNNING'
-                    AND last_success_at>=?) AND NOT EXISTS (
-                    SELECT 1 FROM tasks WHERE status='QUEUED' AND source<>'BACKGROUND')
-                """, Boolean.class, task, window.freshSince(Instant.now())))) throw postponed();
+                    AND last_success_at>=?) AND (? OR NOT EXISTS (
+                    SELECT 1 FROM tasks WHERE status='QUEUED' AND source<>'BACKGROUND'))
+                """, Boolean.class, task, window.freshSince(Instant.now()), manual))) throw postponed();
         var request = new ChatRequest(model, messages, List.of(), output, row.purpose());
         var response = llm.chat(request, context);
         var message = response.getMessage();
@@ -165,7 +174,7 @@ public class ProjectAnalysis {
             throw AnalysisDocument.invalid();
         }
         if (input.has("plan") && !input.has("feedback")) {
-            var review = PlanReview.parse(json, message.getContent(), input.at("/issue/criteria").size());
+            var review = PlanReview.parse(json, message.getContent(), input.at("/issue/criteria"));
             return Optional.of(new Outcome(new AgentResult(review.summary(), 1), null, null, review));
         }
         var doc = input.has("feedback") ? PlanRevision.apply(json, message.getContent(), input)
@@ -219,17 +228,20 @@ public class ProjectAnalysis {
             }
             db.update("""
                     INSERT INTO project_plan_reviews(task_id,reviewer_model,passed,report,allow_revision)
-                    VALUES (?,?,?,?::jsonb,true)
-                    """, task, route, review.passed(), review.report().toString());
+                    SELECT ?,?,?,?::jsonb,rework_round<2 AND rereview_of IS NULL FROM project_task_links WHERE task_id=?
+                    """, task, route, review.passed(), review.report().toString(), task);
             if (!review.passed()) {
                 // A manual decision is attached to the last draft. Never turn it into an extra paid round.
                 db.update("""
                         INSERT INTO project_questions(task_id,question,options)
-                        SELECT review_of, 'После двух доработок остаются замечания по задаче №' || number ||
+                        SELECT review_of, CASE WHEN rework_round=2 THEN 'После двух доработок'
+                            ELSE 'После адресной доработки' END || ' остаются замечания по задаче №' || number ||
                             '. Откройте /review ' || number ||
+                            CASE WHEN rework_round=2 THEN '. Для одной адресной правки — /revise ' || number ||
+                                ' номер_критерия' ELSE '. Попытки исчерпаны' END ||
                             '. Как поступить? Свой ответ учту при новом одобрении этой редакции.',
                             '["Уточню требования в GitHub","Оставить для ручного разбора"]'::jsonb
-                        FROM project_task_links WHERE task_id=? AND rework_round=2
+                        FROM project_task_links WHERE task_id=? AND rework_round>=2 AND rereview_of IS NULL
                         """, task);
             }
             return;

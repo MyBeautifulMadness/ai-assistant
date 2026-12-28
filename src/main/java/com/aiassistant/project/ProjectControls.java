@@ -1,11 +1,16 @@
 package com.aiassistant.project;
 
+import com.aiassistant.budget.PlanRouting;
+import com.aiassistant.contracts.task.Channel;
+import com.aiassistant.contracts.task.TaskService;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
 import java.security.SecureRandom;
+import java.time.Instant;
 import java.util.List;
 import java.util.UUID;
 import java.util.stream.Collectors;
@@ -16,9 +21,16 @@ class ProjectControls {
     private final JdbcTemplate db;
     private final TransactionTemplate tx;
     private final SecureRandom random = new SecureRandom();
+    private final ProjectWindow window;
+    private final ObjectMapper json;
+    private final TaskService tasks;
 
-    ProjectControls(JdbcTemplate db, PlatformTransactionManager transactions) {
+    ProjectControls(JdbcTemplate db, PlatformTransactionManager transactions, ProjectWindow window, ObjectMapper json,
+                    TaskService tasks) {
+        this.tasks = tasks;
         this.db = db;
+        this.window = window;
+        this.json = json;
         tx = new TransactionTemplate(transactions);
     }
 
@@ -49,6 +61,123 @@ class ProjectControls {
                 INSERT INTO project_actions(project_id, channel, telegram_update, action, selection)
                 VALUES (?,?,?,?,?) ON CONFLICT (project_id, telegram_update) DO NOTHING
                 """, project, request.channel(), request.update(), action, selection) == 1;
+    }
+
+    private int preview(UUID project, Request request, String action, String selection) {
+        int challenge = random.nextInt(100000, 1000000);
+        db.update("""
+                INSERT INTO project_previews(project_id,channel,action,selection,code,expires_at)
+                VALUES (?,?,?,?,?,now()+interval '10 minutes')
+                ON CONFLICT (project_id,channel) DO UPDATE SET action=excluded.action, selection=excluded.selection,
+                    code=excluded.code, expires_at=excluded.expires_at
+                """, project, request.channel(), action, selection, challenge);
+        return challenge;
+    }
+
+    private boolean consume(UUID project, Request request, String action, String selection, int code) {
+        return db.update("""
+                DELETE FROM project_previews WHERE project_id=? AND channel=? AND action=? AND code=?
+                    AND selection=? AND expires_at>clock_timestamp()
+                """, project, request.channel(), action, code, selection) == 1;
+    }
+
+    private record Verdict(UUID review, int revision, int version, String stage, String author, String base) {}
+
+    String rereview(Request request, int number, Integer code) {
+        if (!window.enabled()) return "Планировщик проекта отключён. Проверьте /project.";
+        return tx.execute(status -> {
+            var project = lock(request);
+            if (project.paused()) return "Проект на паузе. Снять паузу — /resume.";
+            if (!project.synced()) return "Дождитесь успешной синхронизации · /project.";
+            var rows = db.query("""
+                    SELECT q.task_id,q.revision,q.rework_round+1,q.stage,a.author_model,left(a.base_sha,8)
+                    FROM project_pipeline q JOIN github_projects p ON p.id=q.project_id
+                    JOIN project_plan_reviews r ON r.task_id=q.task_id
+                    JOIN project_analyses a ON a.task_id=q.analysis_id
+                    WHERE q.project_id=? AND q.number=? AND p.last_success_at>=?
+                      AND NOT r.passed
+                      AND q.decision='APPROVED' AND q.issue_state='open' AND cardinality(q.blockers)=0
+                      AND a.author_model IS NOT NULL AND a.markdown IS NOT NULL
+                    """, (rs, i) -> new Verdict(rs.getObject(1, UUID.class), rs.getInt(2), rs.getInt(3),
+                    rs.getString(4), rs.getString(5), rs.getString(6)), project.id(), number, window.freshSince(Instant.now()));
+            if (rows.isEmpty() || !PlanReview.canRepeat(rows.getFirst().stage())) {
+                return "Повторное ревью доступно для актуального плана с замечаниями без активной работы. "
+                    + "Проверьте /progress " + number + " и свежесть /project.";
+            }
+            var prior = rows.getFirst();
+            String signature = number + ":" + prior.review() + ":" + prior.stage();
+            if (code == null) {
+                String reviewer = PlanRouting.planningRoute(PlanRouting.independentReviewer(prior.author()), false);
+                int challenge = preview(project.id(), request, "REREVIEW", signature);
+                return "Повторное ревью · " + request.repository() + " · №" + number + " · ред. " + prior.revision()
+                        + " · версия плана " + prior.version() + " · коммит " + prior.base()
+                        + "\nРецензент · " + PlanRouting.display(reviewer) + " · один вызов из личного бюджета."
+                        + "\nПлан останется прежним. Новый вердикт определит этап задачи. Автоправок не будет."
+                        + "\nПодтвердите в этом интерфейсе в течение 10 минут\n/rereview " + number + " " + challenge;
+            }
+            if (!consume(project.id(), request, "REREVIEW", signature, code)) {
+                return "Код недействителен или решение изменилось. Повторите /rereview " + number + ".";
+            }
+            if (!recordAction(project.id(), request, "REREVIEW", signature)) return "Это сообщение уже обработано.";
+            var job = tasks.submitProjectReview(request.owner(), project.id(), Channel.valueOf(request.channel()), number);
+            int linked = db.update("""
+                    INSERT INTO project_task_links(task_id,project_id,number,revision,stage,decision_version,
+                                                   analysis_round,review_of,rework_round,rereview_of)
+                    SELECT ?,project_id,number,revision,'PLAN_REVIEW',decision_version,
+                           analysis_round,analysis_id,rework_round,task_id
+                    FROM project_pipeline WHERE project_id=? AND number=? AND task_id=?
+                    """, job.getId(), project.id(), number, prior.review());
+            if (linked != 1) throw new IllegalStateException("Plan changed during confirmation");
+            return "Повторное ревью поставлено в очередь · версия плана " + prior.version()
+                    + ". Статус — /progress " + number + ", результат — /review " + number + ".";
+        });
+    }
+
+    private record Target(UUID review, int revision, String stage, String report) {}
+
+    String target(Request request, int number, int criterion, Integer code) {
+        return tx.execute(status -> {
+            var project = lock(request);
+            if (!project.synced()) return "Дождитесь успешной синхронизации · /project.";
+            var rows = db.query("""
+                    SELECT r.task_id,q.revision,q.stage,r.report::text
+                    FROM project_pipeline q JOIN project_plan_reviews r ON r.task_id=q.task_id
+                    JOIN github_projects p ON p.id=q.project_id
+                    WHERE q.project_id=? AND q.number=? AND p.last_success_at>=?
+                      AND q.stage IN ('OWNER_DECISION','MANUAL') AND q.rework_round=2
+                      AND NOT r.passed AND r.target_criterion IS NULL
+                    """, (rs, i) -> new Target(rs.getObject(1, UUID.class), rs.getInt(2), rs.getString(3),
+                    rs.getString(4)), project.id(), number, window.freshSince(Instant.now()));
+            if (rows.isEmpty()) return "Адресная правка доступна один раз после двух доработок. "
+                    + "Проверьте /progress " + number + " и свежесть /project.";
+            var target = rows.getFirst();
+            var fixes = AnalysisDocument.decode(json, target.report()).path("checks").valueStream()
+                    .filter(item -> item.path("n").asInt() == criterion)
+                    .flatMap(item -> PlanReview.required(item).stream()).toList();
+            if (fixes.isEmpty()) return "Нет блокирующих замечаний по К" + criterion + ". Проверьте /review " + number + ".";
+            String action = "TARGET_REVISION";
+            // The review ID pins the exact draft, Issue revision and approval. A manual answer invalidates a preview.
+            String signature = number + ":" + target.review() + ":" + target.stage() + ":" + criterion;
+            if (code == null) {
+                int challenge = preview(project.id(), request, action, signature);
+                return "Адресная доработка · " + request.repository() + " · №" + number + " · ред. "
+                        + target.revision() + " · К" + criterion + "\n" + String.join("\n", fixes)
+                        + "\nМеняется только проверка К" + criterion + " и её ожидание. Ревью охватит весь план."
+                        + "\nДо двух фоновых вызовов. Повторных попыток не будет."
+                        + "\nДля подтверждения в этом чате в течение 10 минут отправьте"
+                        + "\n/revise " + number + " " + criterion + " " + challenge;
+            }
+            if (!consume(project.id(), request, action, signature, code)) {
+                return "Код недействителен или решение изменилось. Повторите /revise " + number + " " + criterion + ".";
+            }
+            if (!recordAction(project.id(), request, action, signature)) return "Это сообщение уже обработано.";
+            int changed = db.update("""
+                    UPDATE project_plan_reviews SET target_criterion=? WHERE task_id=? AND target_criterion IS NULL
+                    """, criterion, target.review());
+            if (changed != 1) throw new IllegalStateException("Review already targeted");
+            return "Разрешена одна адресная доработка К" + criterion + " и независимое ревью. "
+                    + "Запуск по расписанию и бюджету · /progress " + number;
+        });
     }
 
     String revise(Request request, int number) {
@@ -110,20 +239,10 @@ class ProjectControls {
                 if (items.stream().allMatch(item -> action.equals(item.decision()))) {
                     return Result.problem("Для всех выбранных задач это решение уже принято.");
                 }
-                int challenge = random.nextInt(100000, 1000000);
-                db.update("""
-                        INSERT INTO project_previews(project_id,channel,action,selection,code,expires_at)
-                        VALUES (?,?,?,?,?,now()+interval '10 minutes')
-                        ON CONFLICT (project_id,channel) DO UPDATE SET action=excluded.action, selection=excluded.selection,
-                            code=excluded.code, expires_at=excluded.expires_at
-                        """, project.id(), request.channel(), action, signature, challenge);
+                int challenge = preview(project.id(), request, action, signature);
                 return new Result(items, challenge, 0, null);
             }
-            int consumed = db.update("""
-                    DELETE FROM project_previews WHERE project_id=? AND channel=? AND action=? AND code=?
-                        AND selection=? AND expires_at>clock_timestamp()
-                    """, project.id(), request.channel(), action, code, signature);
-            if (consumed == 0) {
+            if (!consume(project.id(), request, action, signature, code)) {
                 return Result.problem("Код недействителен или карточки изменились. Ничего не изменено. "
                         + "Повторите команду без кода и сверьте редакции.");
             }

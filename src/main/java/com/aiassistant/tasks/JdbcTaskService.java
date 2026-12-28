@@ -26,6 +26,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.sql.ResultSet;
@@ -70,7 +71,18 @@ class JdbcTaskService implements TaskService {
     @Override
     @Transactional
     public TaskView submit(UUID ownerId, SubmitTaskRequest request) {
-        return insert(ownerId, request, null);
+        return insert(ownerId, request, null, false);
+    }
+
+    // The caller must link this task to the exact draft in the same transaction.
+    @Override
+    @Transactional(propagation = Propagation.MANDATORY)
+    public TaskView submitProjectReview(UUID ownerId, UUID projectId, Channel channel, int issue) {
+        if (channel != Channel.CLI && channel != Channel.TELEGRAM) throw new IllegalArgumentException("Owner only");
+        UUID chat = db.queryForObject("SELECT id FROM conversations WHERE project_id=? AND owner_id=?",
+                UUID.class, projectId, ownerId);
+        return insert(ownerId, new SubmitTaskRequest(chat, "Повторно проверь план Issue №" + issue, channel,
+                "project-review:" + UUID.randomUUID()), null, true);
     }
 
     @Override
@@ -80,10 +92,10 @@ class JdbcTaskService implements TaskService {
                 || estimate.compareTo(Duration.ofDays(1)) > 0 || estimate.toMillis() < 1) {
             throw error(ErrorCode.INVALID_ARGUMENT, "Разделите работу на шаги, которые помещаются в период работы ПК.");
         }
-        return insert(ownerId, new SubmitTaskRequest(conversationId, text, Channel.BACKGROUND, key), estimate.toMillis());
+        return insert(ownerId, new SubmitTaskRequest(conversationId, text, Channel.BACKGROUND, key), estimate.toMillis(), true);
     }
 
-    private TaskView insert(UUID ownerId, SubmitTaskRequest request, Long estimate) {
+    private TaskView insert(UUID ownerId, SubmitTaskRequest request, Long estimate, boolean allowProject) {
         String key = request.getIdempotencyKey();
         if (key.length() > 128 || key.indexOf(0) >= 0 || request.getText().indexOf(0) >= 0) {
             throw error(ErrorCode.INVALID_ARGUMENT, "Invalid task text or idempotency key");
@@ -92,7 +104,7 @@ class JdbcTaskService implements TaskService {
         if (db.queryForList("""
                 SELECT id FROM conversations WHERE owner_id = ? AND id = ? AND deleted_at IS NULL
                     AND (project_id IS NULL OR ?) FOR KEY SHARE
-                """, UUID.class, ownerId, conversationId, estimate != null).isEmpty()) {
+                """, UUID.class, ownerId, conversationId, allowProject).isEmpty()) {
             throw error(ErrorCode.NOT_FOUND, "Диалог не найден.");
         }
         var inserted = db.query("""

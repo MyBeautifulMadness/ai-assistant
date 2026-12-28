@@ -141,10 +141,12 @@ class ProjectStore {
     ProjectService.Artifacts artifacts(UUID owner, String repo, int number) {
         return db.query("""
                 SELECT a.markdown,a.report,b.content->'criteria',a.sources->'skills',a.sources->'missingSkills',
-                       q.stage,q.status,a.author_model,r.reviewer_model,r.report,q.title,a.base_sha,q.rework_round
+                       q.stage,q.status,a.author_model,r.reviewer_model,r.report,q.title,a.base_sha,q.rework_round,
+                       job.rereview_of IS NOT NULL AS repeated
                 FROM project_pipeline q JOIN github_projects p ON p.id=q.project_id
                 JOIN project_backlog b USING(project_id,number,revision)
                 JOIN project_analyses a ON a.task_id=q.analysis_id
+                LEFT JOIN project_task_links job ON job.task_id=q.task_id
                 LEFT JOIN project_plan_reviews r ON r.task_id=CASE
                     WHEN q.stage='PLAN_REVISION' THEN q.feedback_id ELSE q.task_id END
                 WHERE p.owner_id=? AND lower(p.repository)=lower(?) AND q.number=?
@@ -159,6 +161,17 @@ class ProjectStore {
                 if (rs.getString(10) != null) {
                     var result = PlanReview.validate(json.readTree(rs.getString(10)), criteria.size());
                     review = result.summary() + " · " + PlanRouting.display(rs.getString(9)) + "\n" + result.details();
+                    if (!result.passed() && PlanReview.canRepeat(rs.getString(6))) {
+                        review += "\n/rereview " + number + " — повторная проверка без правки плана";
+                    }
+                    if (rs.getInt(13) == 2 && ("OWNER_DECISION".equals(rs.getString(6)) || "MANUAL".equals(rs.getString(6)))) {
+                        for (var check : result.report().path("checks")) {
+                            if (!PlanReview.required(check).isEmpty()) {
+                                review += "\n/revise " + number + " " + check.path("n").asInt()
+                                        + " — предпросмотр адресной правки";
+                            }
+                        }
+                    }
                 } else if ("UNREVIEWED".equals(rs.getString(6))) {
                     review = "Архивный план без независимого ревью. Для нового анализа нужно повторное одобрение.";
                 } else if ("FAILED".equals(rs.getString(7))) {
@@ -166,6 +179,7 @@ class ProjectStore {
                 } else {
                     review = "Ревью ещё не завершено. Разработка заблокирована.";
                 }
+                if (rs.getBoolean("repeated")) review = "Повторное ревью по запросу владельца\n" + review;
                 int cycle = rs.getInt(13);
                 int version = "PLAN_REVISION".equals(rs.getString(6)) ? cycle - 1 : cycle;
                 String header = "Задача №" + number + " · версия плана " + (version + 1) + (rs.getString(8) == null ? "" :

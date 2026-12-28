@@ -247,7 +247,8 @@ class TaskChannelsIntegrationTest {
                      "checks":[{"n":1,"step":2,"test":"Запустить игру","expected":"Открылось окно"}]}
                     """));
             gateway.replies.add(answer("""
-                    {"checks":[{"n":1,"reason":"Возможен зависший процесс","fix":"Проверить тайм-аут"}],"globalFix":""}
+                    {"checks":[{"n":1,"reason":"Возможен зависший процесс","blockers":[
+                    {"kind":"MISSING","requirement":"Запуск","fix":"Проверить тайм-аут"}],"advice":[]}],"globalFix":""}
                     """));
             gateway.replies.add(answer("""
                     {"checks":[{"n":1,"test":"Прервать зависший процесс","expected":"Открылось окно или отказ через 30 с"}],
@@ -255,19 +256,25 @@ class TaskChannelsIntegrationTest {
                     """));
             if (exhaust) {
                 String rejected = """
-                        {"checks":[{"n":1,"reason":"Требуется уточнение","fix":"Проверить тайм-аут"}],"globalFix":""}
+                        {"checks":[{"n":1,"reason":"Требуется уточнение","blockers":[
+                        {"kind":"UNTESTABLE","requirement":"Запуск","fix":"Проверить тайм-аут"}],"advice":[]}],"globalFix":""}
                         """;
                 gateway.replies.add(answer(rejected));
                 gateway.replies.add(answer("""
                         {"checks":[{"n":1,"test":"Зависание при запуске","expected":"Ошибка через 30 с"}],"steps":[]}
                         """));
                 gateway.replies.add(answer(rejected));
-            } else {
                 gateway.replies.add(answer("""
-                        {"checks":[{"n":1,"reason":"Шаг 2 проверяет открытие окна","fix":""}],"globalFix":""}
+                        {"checks":[{"n":1,"test":"Зависание процесса сцены","expected":"Ошибка по тайм-ауту 30 с"}],"steps":[]}
                         """));
+                gateway.replies.add(answer(rejected));
+                gateway.replies.add(answer("{}"));
+                gateway.replies.add(answer(rejected));
             }
-            int total = exhaust ? 7 : 5;
+            gateway.replies.add(answer("""
+                    {"checks":[{"n":1,"reason":"Шаг 2 проверяет открытие окна","blockers":[],"advice":["Сохранить лог"]}],"globalFix":""}
+                    """));
+            int total = exhaust ? 11 : 5;
             for (int pass = 0; pass <= total; pass++) {
                 var builder = new SpringApplicationBuilder(AssistantApplication.class);
                 builder.initializers(ctx -> {
@@ -338,24 +345,101 @@ class TaskChannelsIntegrationTest {
                         continue;
                     }
                     if (exhaust) {
+                        if (pass >= 10) {
+                            assertThat(report).contains("ревью пройдено", "повторное ревью", "адресная доработка К1");
+                            assertThat(projectCommand(api, "/review 1")).contains("версия плана 4", "Повторное ревью", "Sol", "Сохранить лог");
+                            assertThat(projectCommand(api, "/rereview 1")).contains("доступно для актуального плана");
+                            assertThat(projectCommand(api, "/questions 1")).contains("Открытых вопросов нет");
+                            assertThat(db.queryForObject("SELECT count(*) FROM project_analyses", Integer.class)).isEqualTo(5);
+                            assertThat(db.queryForObject("SELECT count(*) FROM project_plan_reviews", Integer.class)).isEqualTo(6);
+                            assertThat(db.queryForObject("SELECT count(*) FROM messages", Integer.class)).isZero();
+                            assertThat(db.queryForObject("""
+                                    SELECT count(*) FROM project_task_links l JOIN project_task_links old ON old.task_id=l.rereview_of
+                                    JOIN llm_budget_calls c ON c.task_id=l.task_id WHERE old.review_of=l.review_of
+                                    AND c.workload='OWNER' AND c.routing_reason='PLAN_REVIEW_SOL' AND c.state='SETTLED'
+                                    """, Integer.class)).isEqualTo(3);
+                            assertThat(gateway.calls).hasSize(12);
+                            var original = gateway.calls.stream().skip(8).findFirst().orElseThrow().body();
+                            gateway.calls.stream().skip(9).forEach(call -> {
+                                assertThat(call.body().path("messages")).isEqualTo(original.path("messages"));
+                                assertThat(call.body().has("tools")).isFalse();
+                            });
+                            continue;
+                        }
+                        if (pass == 7) {
+                            assertThat(report).contains("адресная доработка К1", "независимого ревью").doesNotContain("3 из 2");
+                            assertThat(gateway.calls).hasSize(8);
+                            assertThat(gateway.calls.stream().skip(7).findFirst().orElseThrow().body()
+                                    .at("/messages/2/content").asText()).contains("targetCriterion", "Проверить тайм-аут");
+                            db.update("UPDATE llm_budget_calls SET started_at=now()-interval '10 minutes', "
+                                    + "finished_at=now()-interval '9 minutes'");
+                            continue;
+                        }
                         assertThat(db.queryForObject("SELECT count(*) FROM project_dispatchable", Integer.class)).isZero();
-                        assertThat(gateway.calls).hasSize(7);
                         assertThat(projectCommand(api, "/revise 1")).contains("Нет прежнего");
                         assertThat(projectCommand(api, "/review 1")).contains("Требуются изменения");
                         if (pass == 6) {
+                            assertThat(gateway.calls).hasSize(7);
+                            assertThat(projectCommand(api, "/review 1")).contains("/revise 1 1");
                             assertThat(report).contains("цикл 2 из 2", "решение владельца");
                             assertThat(projectCommand(api, "/questions 1")).contains("После двух доработок");
                             bot.deliverQuestions(Instant.now());
                             bot.deliverQuestions(Instant.now().plusSeconds(30));
                             verify(client, times(1)).send(eq(TELEGRAM_USER), contains("После двух доработок"));
-                            assertThat(projectCommand(api, "/answer 3 Нужен запуск на Linux")).contains("новое одобрение");
-                        } else {
-                            assertThat(report).contains("автоматические попытки закончились");
+                            assertThat(projectCommand(api, "/revise 1 2")).contains("Нет блокирующих");
+                            var confirm = projectCommand(api, "/revise 1 1").lines().toList().getLast();
+                            assertThat(confirm).matches("/revise 1 1 [0-9]{6}");
+                            assertThat(db.queryForObject("SELECT count(*) FROM project_dispatchable", Integer.class)).isZero();
+                            bot.handleUpdate(92, message(TELEGRAM_USER, TELEGRAM_USER, "private", confirm));
+                            verify(client).send(eq(TELEGRAM_USER), contains("Код недействителен"));
+                            assertThat(projectCommand(api, confirm)).contains("Разрешена одна адресная");
+                            assertThat(projectCommand(api, confirm)).contains("один раз");
                             assertThat(projectCommand(api, "/questions 1")).contains("Открытых вопросов нет");
+                            db.update("UPDATE llm_budget_calls SET started_at=now()-interval '10 minutes', "
+                                    + "finished_at=now()-interval '9 minutes'");
+                        } else {
+                            assertThat(projectCommand(api, "/review 1")).doesNotContain("/revise 1 1");
+                            assertThat(projectCommand(api, "/revise 1 1")).contains("один раз");
+                            if (pass == 8) {
+                                assertThat(projectCommand(api, "/questions 1")).contains("После адресной доработки");
+                                var preview = projectCommand(api, "/rereview 1");
+                                assertThat(preview).contains("версия плана 4", "личного бюджета", "Sol");
+                                var confirm = preview.lines().toList().getLast();
+                                assertThat(confirm).matches("/rereview 1 [0-9]{6}");
+                                bot.handleUpdate(93, message(TELEGRAM_USER, TELEGRAM_USER, "private", confirm));
+                                verify(client).send(eq(TELEGRAM_USER), contains("Код недействителен"));
+                                assertThat(gateway.calls).hasSize(9);
+                                assertThat(projectCommand(api, confirm)).contains("поставлено в очередь");
+                                assertThat(projectCommand(api, confirm)).doesNotContain("поставлено в очередь");
+                                for (int i = 0; i < 150 && db.queryForObject(
+                                        "SELECT count(*) FROM tasks WHERE status='FAILED'", Integer.class) == 0; i++) {
+                                    Thread.sleep(100);
+                                }
+                                assertThat(projectCommand(api, "/progress 1")).contains("сохранён предыдущий вердикт");
+                                assertThat(projectCommand(api, "/questions 1")).contains("После адресной доработки");
+                                assertThat(projectCommand(api, "/review 1")).contains("Требуются изменения");
+                                var retry = projectCommand(api, "/rereview 1").lines().toList().getLast();
+                                assertThat(projectCommand(api, retry)).contains("поставлено в очередь");
+                            } else {
+                                assertThat(gateway.calls).hasSize(11);
+                                assertThat(db.queryForObject("SELECT count(*) FROM project_questions", Integer.class)).isEqualTo(4);
+                                assertThat(projectCommand(api, "/questions 1")).contains("После адресной доработки");
+                                var stale = projectCommand(api, "/rereview 1").lines().toList().getLast();
+                                assertThat(projectCommand(api, "/answer 4 Нужен запуск на Linux")).contains("новое одобрение");
+                                assertThat(projectCommand(api, stale)).contains("Код недействителен");
+                                assertThat(projectCommand(api, "/progress 1")).contains("автоматические попытки закончились");
+                                assertThat(projectCommand(api, "/questions 1")).contains("Открытых вопросов нет");
+                                var capture = ArgumentCaptor.forClass(String.class);
+                                bot.handleUpdate(94, message(TELEGRAM_USER, TELEGRAM_USER, "private", "/rereview 1"));
+                                verify(client, times(2)).send(eq(TELEGRAM_USER), capture.capture());
+                                var confirm = capture.getValue().lines().toList().getLast();
+                                bot.handleUpdate(95, message(TELEGRAM_USER, TELEGRAM_USER, "private", confirm));
+                                verify(client).send(eq(TELEGRAM_USER), contains("поставлено в очередь"));
+                            }
                         }
                         continue;
                     }
-                    assertThat(projectCommand(api, "/review 1")).contains("Ревью пройдено", "Sol", "Шаг 2");
+                    assertThat(projectCommand(api, "/review 1")).contains("Ревью пройдено", "Sol", "Шаг 2", "Сохранить лог");
                     assertThat(projectCommand(api, "/estimate 1")).contains("Сложность", "Sol", "Astra");
                     assertThat(report).contains("разбор готов", "План проверки сборки");
                     assertThat(projectCommand(api, "/analysis 1")).contains("Linux", "Окно 1280×720",

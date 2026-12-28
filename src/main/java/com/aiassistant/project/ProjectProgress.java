@@ -30,10 +30,17 @@ class ProjectProgress {
                 SELECT q.*, cardinality(q.blockers) AS pending, array_to_string(q.blockers[1:6], ', №') AS unmet,
                     CASE WHEN ? AND t.status='SUCCEEDED' THEN t.answer END AS analysis,
                     a.markdown IS NOT NULL AS ready,
-                    left(a.base_sha, 8) AS base
+                    left(a.base_sha, 8) AS base, prior.target_criterion, job.rereview_of IS NOT NULL AS repeated,
+                    (SELECT failed.error->>'code' FROM project_task_links retry JOIN tasks failed ON failed.id=retry.task_id
+                        WHERE retry.rereview_of=q.task_id AND failed.status='FAILED'
+                        ORDER BY failed.created_at DESC LIMIT 1) AS review_error
                 FROM project_pipeline q JOIN github_projects p ON p.id=q.project_id
                 LEFT JOIN tasks t ON t.id=q.analysis_id
                 LEFT JOIN project_analyses a ON a.task_id=q.analysis_id
+                LEFT JOIN project_task_links author ON author.task_id=q.analysis_id
+                LEFT JOIN project_task_links job ON job.task_id=q.task_id
+                LEFT JOIN project_plan_reviews prior ON prior.task_id=CASE
+                    WHEN q.stage='PLAN_REVISION' THEN q.feedback_id ELSE author.revision_of END
                 WHERE p.owner_id=? AND lower(p.repository)=lower(?) AND (?::int IS NULL OR q.number=?)
                 ORDER BY CASE q.status WHEN 'RUNNING' THEN 0 WHEN 'QUEUED' THEN 1 ELSE 2 END,
                     (q.decision='APPROVED' AND q.issue_state='open') DESC, q.number LIMIT 13
@@ -61,7 +68,23 @@ class ProjectProgress {
         else text.append(" · ");
         text.append(state(rs, time));
         int round = rs.getInt("rework_round");
-        if (round > 0) text.append(" · цикл ").append(round).append(" из 2");
+        if (round == 3) text.append(" · адресная доработка К").append(rs.getInt("target_criterion"));
+        else if (round > 0) text.append(" · цикл ").append(round).append(" из 2");
+        if (rs.getBoolean("repeated") && "SUCCEEDED".equals(rs.getString("status"))) {
+            text.append(" · повторное ревью");
+        }
+        if (detail && PlanReview.canRepeat(rs.getString("stage"))) {
+            if (rs.getString("review_error") != null) {
+                text.append("\nОшибка повторного ревью · ").append(rs.getString("review_error"))
+                        .append(" · сохранён предыдущий вердикт");
+            }
+            text.append("\nПроверить тот же план ещё раз · /rereview ").append(rs.getInt("number"));
+        }
+        if (detail && round == 2 && ("OWNER_DECISION".equals(rs.getString("stage"))
+                || "MANUAL".equals(rs.getString("stage")))) {
+            text.append("\nОдна адресная правка с подтверждением · /revise ").append(rs.getInt("number"))
+                    .append(" номер_критерия");
+        }
         var blockers = rs.getString("unmet");
         if (!blockers.isEmpty() && "open".equals(rs.getString("issue_state"))) {
             text.append(" · ждёт №").append(blockers);
@@ -89,7 +112,7 @@ class ProjectProgress {
         if ("FAILED".equals(rs.getString("status"))) return "ошибка · " + rs.getString("error_code")
                 + " · автоматический повтор остановлен";
         String work = switch (stage) {
-            case "PLAN_REVIEW" -> "ревью плана";
+            case "PLAN_REVIEW" -> rs.getBoolean("repeated") ? "повторное ревью плана" : "ревью плана";
             case "PLAN_REVISION" -> "доработка плана";
             default -> "анализ";
         };

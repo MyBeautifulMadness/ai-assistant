@@ -26,7 +26,9 @@ public class ProjectCommands {
             /analysis 4 [страница] — документ по задаче
             /diagram 4 [страница] — схема работ и критериев Mermaid
             /revise 4 — разрешить доработку старого плана с замечаниями (до 4 вызовов)
+            /revise 4 2 — адресно исправить К2 задачи №4 после двух попыток, с подтверждением
             /review 4 [страница] — независимое ревью плана
+            /rereview 4 — повторное ревью без правки плана, с подтверждением
             /estimate 4 — прогноз затрат на разработку
             /backlog [страница] — задачи GitHub
             /issue 4 — карточка и критерии
@@ -35,7 +37,8 @@ public class ProjectCommands {
             /sync — обновить из GitHub
             /pause и /resume — приостановить или разрешить новые шаги проекта""";
     private static final Set<String> COMMANDS = Set.of("/project", "/backlog", "/issue", "/approve",
-            "/reject", "/sync", "/pause", "/resume", "/progress", "/analysis", "/diagram", "/review", "/estimate", "/revise", "/questions", "/answer");
+            "/reject", "/sync", "/pause", "/resume", "/progress", "/analysis", "/diagram", "/review", "/rereview",
+            "/estimate", "/revise", "/questions", "/answer");
     private static final Pattern RANGE = Pattern.compile("([1-9][0-9]{0,9})(?:-([1-9][0-9]{0,9}))?(?:\\s+([0-9]{6}))?");
     private static final int PAGE_SIZE = 12;
     private static final int MAX_BATCH = 20;
@@ -80,7 +83,14 @@ public class ProjectCommands {
                 case "/questions" -> questions.list(request, arg.isBlank() ? null : positive(arg));
                 case "/answer" -> questions.answer(request, arg);
                 case "/analysis", "/diagram", "/review", "/estimate" -> artifact(owner, cmd, arg);
-                case "/revise" -> controls.revise(request, positive(arg));
+                case "/revise" -> revise(request, arg);
+                case "/rereview" -> {
+                    var args = arg.split("\\s+");
+                    if (arg.isBlank() || args.length > 2 || (args.length == 2 && !args[1].matches("[1-9][0-9]{5}"))) {
+                        yield "Для повторного ревью — /rereview номер_задачи [код].";
+                    }
+                    yield controls.rereview(request, positive(args[0]), args.length == 2 ? positive(args[1]) : null);
+                }
                 case "/issue" -> issue(owner, arg);
                 case "/approve", "/reject" -> decide(request, cmd, arg);
                 default -> {
@@ -107,6 +117,16 @@ public class ProjectCommands {
         } catch (NumberFormatException | ArithmeticException e) {
             return "Проверьте номер. Примеры — /issue 4, /backlog 2, /approve 1-5, /analysis 4.";
         }
+    }
+
+    private String revise(ProjectControls.Request request, String arg) {
+        var args = arg.split("\\s+");
+        if (args.length == 1) return controls.revise(request, positive(arg));
+        if (args.length > 3 || (args.length == 3 && !args[2].matches("[1-9][0-9]{5}"))) {
+            return "Для адресной правки — /revise номер_задачи номер_критерия [код].";
+        }
+        return controls.target(request, positive(args[0]), positive(args[1]),
+                args.length == 3 ? positive(args[2]) : null);
     }
 
     private String artifact(UUID owner, String cmd, String arg) {

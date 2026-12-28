@@ -10,6 +10,7 @@ import com.aiassistant.contracts.common.PageRequest;
 
 public interface TaskService {
     TaskView submit(UUID ownerId, SubmitTaskRequest request);
+    TaskView submitProjectReview(UUID ownerId, UUID projectId, Channel channel, int issue);
     TaskView submitBackground(UUID ownerId, UUID conversationId, String text, String key, Duration estimatedDuration);
     TaskView get(UUID ownerId, UUID taskId);
     Page<TaskView> list(UUID ownerId, UUID conversationId, PageRequest page);

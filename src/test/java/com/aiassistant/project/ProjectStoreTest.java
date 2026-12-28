@@ -68,7 +68,7 @@ class ProjectStoreTest {
         var window = new ProjectWindow(identity, hours, recovery, REPO, Duration.ofMinutes(15), true, Duration.ofMinutes(5));
         scheduler = new ProjectScheduler(db, tx, window, identity, tasks, admission, true);
         questions = new ProjectQuestions(db, json, tx, window, "Asia/Tomsk", "18:00", "22:00", true);
-        commands = new ProjectCommands(project, new ProjectControls(db, tx), new ProjectProgress(project, scheduler, db),
+        commands = new ProjectCommands(project, new ProjectControls(db, tx, window, json, tasks), new ProjectProgress(project, scheduler, db),
                 questions, "Asia/Tomsk");
     }
 

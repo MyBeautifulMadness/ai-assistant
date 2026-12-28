@@ -21,12 +21,16 @@ class ProjectAdmission {
 
     record Decision(boolean ready, String detail) {}
 
+    boolean routesAvailable() {
+        return models.snapshot(Instant.now().plusSeconds(2)).routed();
+    }
+
     // Preview only. The gateway still reselects and reserves under the daily ledger lock.
     Decision check(Purpose purpose) {
         Instant now = Instant.now();
         var reason = window.waitReason(now);
         if (reason != null) return new Decision(false, reason);
-        if (!models.snapshot(now.plusSeconds(2)).routed()) {
+        if (!routesAvailable()) {
             return new Decision(false, "Жду маршрутов подписки Astra и Sol · /model.");
         }
         var state = budget.preflight();

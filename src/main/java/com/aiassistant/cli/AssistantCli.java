@@ -151,9 +151,14 @@ public final class AssistantCli implements Callable<Integer> {
         return projectCommand("/diagram", args);
     }
 
-    @Command(name = "revise", description = "Enable corrections for an existing reviewed plan.")
-    int revise(@Parameters(arity = "1") String[] args) throws IOException, InterruptedException {
+    @Command(name = "revise", description = "Enable legacy corrections or target one criterion with confirmation.")
+    int revise(@Parameters(arity = "1..3", paramLabel = "ISSUE [CRITERION [CODE]]") String[] args) throws IOException, InterruptedException {
         return projectCommand("/revise", args);
+    }
+
+    @Command(name = "rereview", description = "Preview or confirm one independent review of the unchanged plan.")
+    int rereview(@Parameters(arity = "1..2", paramLabel = "ISSUE [CODE]") String[] args) throws IOException, InterruptedException {
+        return projectCommand("/rereview", args);
     }
 
     @Command(name = "review", description = "Read the independent plan review.")
