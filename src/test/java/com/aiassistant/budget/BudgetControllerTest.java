@@ -150,13 +150,14 @@ class BudgetControllerTest {
         var report = mock(com.aiassistant.host.HostRecovery.Report.class);
         when(recovery.status()).thenReturn(report);
         when(recovery.backgroundReady(any())).thenReturn(true);
-        var sampler = new BackgroundSampler(db, host, recovery, "Asia/Tomsk");
+        var project = mock(com.aiassistant.project.ProjectWindow.class);
+        var sampler = new BackgroundSampler(db, host, recovery, project, "Asia/Tomsk");
         var morning = START.plusSeconds(10 * 3600);
         sampler.tick(START);
         sampler.tick(morning);
         sampler.tick(morning.plusSeconds(100));
         sampler.stop();
-        var afterRestart = new BackgroundSampler(db, host, recovery, "Asia/Tomsk");
+        var afterRestart = new BackgroundSampler(db, host, recovery, project, "Asia/Tomsk");
         afterRestart.tick(morning.plusSeconds(200));
         afterRestart.tick(morning.plusSeconds(7200));
         afterRestart.tick(START.plusSeconds(23 * 3600 + 1800));

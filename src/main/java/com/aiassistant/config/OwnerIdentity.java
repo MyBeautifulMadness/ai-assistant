@@ -54,6 +54,7 @@ public final class OwnerIdentity {
     }
 
     UUID ownerId() { return ownerId; }
+    public Optional<UUID> configuredOwner() { return Optional.ofNullable(ownerId); }
     public Optional<UUID> workspaceFor(UUID owner) {
         return owner.equals(ownerId) ? Optional.of(workspaceId) : Optional.empty();
     }

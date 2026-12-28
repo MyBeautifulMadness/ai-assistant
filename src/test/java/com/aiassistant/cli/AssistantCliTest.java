@@ -37,6 +37,56 @@ class AssistantCliTest {
     }
 
     @Test
+    void exportCreatesSeparateCopiesAndOnlyUsesLocalNames(@org.junit.jupiter.api.io.TempDir java.nio.file.Path root)
+            throws Exception {
+        var files = new ObjectMapper().createObjectNode().put("markdown", "# План").put("diagram", "flowchart TD");
+        var graph = files.putObject("graph").put("title", "C# <script>").put("base", "a".repeat(40));
+        graph.putArray("steps").add("Измерить 70%").add("Выполнить тест");
+        graph.putArray("checks").addObject().put("number", 1).put("step", 2)
+                .put("criterion", "Код выхода").put("test", "</details><img>").put("expected", "Отказ");
+        InteractiveChat.Api api = (path, body, key) -> {
+            assertThat(path).isEqualTo("project/issues/4/artifacts");
+            return files;
+        };
+        assertThat(AssistantCli.export(api, "../4", root)).contains("Укажите номер");
+        assertThat(AssistantCli.export(api, "4", root)).contains("сохранены");
+        assertThat(AssistantCli.export(api, "4", root)).contains("сохранены");
+        try (var dirs = java.nio.file.Files.list(root)) {
+            assertThat(dirs.toList()).hasSize(2).allSatisfy(folder -> {
+                assertThat(folder.resolve("analysis.md")).hasContent("# План");
+                assertThat(folder.resolve("diagram.mmd")).hasContent("flowchart TD");
+                assertThat(folder.resolve("diagram.html")).content(java.nio.charset.StandardCharsets.UTF_8)
+                        .contains("C# &lt;script&gt;", "70%", "id=\"k1\"", "href=\"#k1\"", "Отказ")
+                        .doesNotContain("<script>", "<img>");
+            });
+        }
+    }
+
+    @Test
+    void projectCommandsUseOwnerEndpointInChatAndAsStandaloneCommands() {
+        var sent = new CopyOnWriteArrayList<String>();
+        var mapper = new ObjectMapper();
+        server.createContext("/api/v1/project/command", exchange -> {
+            if (!("Bearer " + TOKEN).equals(exchange.getRequestHeaders().getFirst("Authorization"))) {
+                reply(exchange, 401, "{}");
+                return;
+            }
+            sent.add(mapper.readTree(exchange.getRequestBody()).path("command").asText());
+            reply(exchange, 200, "{\"text\":\"Состояние проекта\"}");
+        });
+        var commands = java.util.List.of("/project", "/backlog", "/backlog 2", "/issue 4", "/approve 1-5",
+                "/approve 1-5 123456", "/reject 4", "/pause", "/resume", "/sync", "/progress", "/progress 1",
+                "/questions", "/questions 1", "/answer 7 мой ответ", "/analysis 1", "/analysis 1 2", "/diagram 1");
+        assertThat(chat("/help\n" + String.join("\n", commands) + "\n/exit\n")).isZero();
+        assertThat(sent).containsExactlyElementsOf(commands);
+        sent.clear();
+        for (String command : commands) assertThat(chat("", command.substring(1).split(" "))).isZero();
+        assertThat(sent).containsExactlyElementsOf(commands);
+        assertThat(stdout.toString()).contains("/approve", "Состояние проекта").doesNotContain(TOKEN);
+        assertThat(stderr.toString()).isEmpty();
+    }
+
+    @Test
     void defaultCommandKeepsConversationAndShowsAnswersWithoutJson() {
         var dialog = 14;
         var task = UUID.randomUUID();

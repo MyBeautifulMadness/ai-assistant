@@ -9,7 +9,7 @@ import com.aiassistant.contracts.memory.ContextBreakdown;
 
 public final class ChatRequest {
     public enum Purpose {
-        ARCHITECTURE, REVIEW, COMPLEX_LOGIC, DIAGNOSIS, ANALYSIS, DEVELOPMENT, EXTRACTION, GENERAL, COMPACTION
+        ARCHITECTURE, REVIEW, COMPLEX_LOGIC, DIAGNOSIS, ANALYSIS, PLAN_REVIEW_SOL, PLAN_REVIEW_ASTRA, PLAN_REVISION_SOL, PLAN_REVISION_ASTRA, DEVELOPMENT, EXTRACTION, GENERAL, COMPACTION
     }
 
     private final Purpose purpose;

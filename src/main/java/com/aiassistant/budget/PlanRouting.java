@@ -23,13 +23,37 @@ public final class PlanRouting {
         return "The actual model serving this call is " + (sol ? "GPT-6.2 Sol." : "GPT-6.3 Astra.");
     }
 
+    public static Purpose independentReviewer(String author) {
+        if (ModelTariff.ASTRA.route().equals(author)) return Purpose.PLAN_REVIEW_SOL;
+        if (ModelTariff.SOL.route().equals(author)) return Purpose.PLAN_REVIEW_ASTRA;
+        throw new IllegalArgumentException("Expected a recorded plan route");
+    }
+
+    public static Purpose planPurpose(String stage, String author) {
+        return switch (stage) {
+            case "ANALYSIS" -> Purpose.ANALYSIS;
+            case "PLAN_REVIEW" -> independentReviewer(author);
+            case "PLAN_REVISION" -> independentReviewer(author) == Purpose.PLAN_REVIEW_SOL
+                    ? Purpose.PLAN_REVISION_ASTRA : Purpose.PLAN_REVISION_SOL;
+            default -> throw new IllegalArgumentException("Invalid plan stage");
+        };
+    }
+
+    public static String display(String route) {
+        return ModelTariff.displayName(route);
+    }
+
+    public static BigDecimal forecast(Purpose purpose, int input, int output) {
+        return tariff(purpose, null).cost(new com.aiassistant.contracts.llm.TokenUsage(input, output));
+    }
+
     static ModelTariff tariff(Purpose purpose, BudgetStatus background) {
         return switch (purpose) {
-            case ARCHITECTURE, REVIEW, COMPLEX_LOGIC, DIAGNOSIS -> ModelTariff.ASTRA;
+            case PLAN_REVISION_ASTRA, PLAN_REVIEW_ASTRA, ARCHITECTURE, REVIEW, COMPLEX_LOGIC, DIAGNOSIS -> ModelTariff.ASTRA;
             case ANALYSIS -> background != null && (background.getRoutingMode() != Mode.NORMAL
                     || background.backgroundAvailableUsd().compareTo(ModelTariff.ASTRA.shortRequestReserve()) < 0)
                     ? ModelTariff.SOL : ModelTariff.ASTRA;
-            case GENERAL, DEVELOPMENT, EXTRACTION, COMPACTION -> ModelTariff.SOL;
+            case PLAN_REVISION_SOL, PLAN_REVIEW_SOL, GENERAL, DEVELOPMENT, EXTRACTION, COMPACTION -> ModelTariff.SOL;
         };
     }
 

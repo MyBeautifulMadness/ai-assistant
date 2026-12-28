@@ -30,6 +30,14 @@ management:
     health:
       show-details: never
 assistant:
+  project:
+    repository: ${PROJECT_GITHUB_REPOSITORY:}
+    sync-interval: ${PROJECT_SYNC_INTERVAL:15m}
+    scheduler-enabled: ${PROJECT_SCHEDULER_ENABLED:true}
+    questions-from: ${PROJECT_QUESTIONS_FROM:18:00}
+    questions-until: ${PROJECT_QUESTIONS_UNTIL:22:00}
+    notify-questions: ${PROJECT_NOTIFY_QUESTIONS:true}
+    github-token: ${PROJECT_GITHUB_TOKEN:${GITHUB_MCP_TOKEN:}}
   host:
     from: ${HOST_AVAILABLE_FROM:10:00}
     until: ${HOST_AVAILABLE_UNTIL:00:00}

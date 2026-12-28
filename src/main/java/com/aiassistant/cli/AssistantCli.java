@@ -104,6 +104,129 @@ public final class AssistantCli implements Callable<Integer> {
         return token;
     }
 
+    private int projectCommand(String command, String... args) throws IOException, InterruptedException {
+        String input = args == null || args.length == 0 ? command : command + " " + String.join(" ", args);
+        JsonNode reply = request("project/command", json.createObjectNode().put("command", input), null, chatToken());
+        spec.commandLine().getOut().println(reply.path("text").asText("Нет данных о проекте."));
+        return 0;
+    }
+
+    @Command(name = "project", description = "Show project status.")
+    int project() throws IOException, InterruptedException {
+        return projectCommand("/project");
+    }
+
+    @Command(name = "backlog", description = "List project issues.")
+    int backlog(@Parameters(arity = "0..1", paramLabel = "PAGE") String[] args) throws IOException, InterruptedException {
+        return projectCommand("/backlog", args);
+    }
+
+    @Command(name = "progress", description = "Show the scheduler or one issue's analysis.")
+    int progress(@Parameters(arity = "0..1", paramLabel = "NUMBER") String[] args) throws IOException, InterruptedException {
+        return projectCommand("/progress", args);
+    }
+
+    @Command(name = "issue", description = "Show an issue.")
+    int issue(@Parameters(arity = "1", paramLabel = "NUMBER") String[] args) throws IOException, InterruptedException {
+        return projectCommand("/issue", args);
+    }
+
+    @Command(name = "questions", description = "List open project questions.")
+    int questions(@Parameters(arity = "0..1") String[] args) throws IOException, InterruptedException {
+        return projectCommand("/questions", args);
+    }
+
+    @Command(name = "answer", description = "Answer a project question by its number.")
+    int answer(@Parameters(arity = "2..*") String[] args) throws IOException, InterruptedException {
+        return projectCommand("/answer", args);
+    }
+
+    @Command(name = "analysis", description = "Show the issue analysis.")
+    int analysis(@Parameters(arity = "1..2") String[] args) throws IOException, InterruptedException {
+        return projectCommand("/analysis", args);
+    }
+
+    @Command(name = "diagram", description = "Show the issue diagram.")
+    int diagram(@Parameters(arity = "1..2") String[] args) throws IOException, InterruptedException {
+        return projectCommand("/diagram", args);
+    }
+
+    @Command(name = "revise", description = "Enable corrections for an existing reviewed plan.")
+    int revise(@Parameters(arity = "1") String[] args) throws IOException, InterruptedException {
+        return projectCommand("/revise", args);
+    }
+
+    @Command(name = "review", description = "Read the independent plan review.")
+    int review(@Parameters(arity = "1..2") String[] args) throws IOException, InterruptedException {
+        return projectCommand("/review", args);
+    }
+
+    @Command(name = "estimate", description = "Estimate development effort.")
+    int estimate(@Parameters(arity = "1") String[] args) throws IOException, InterruptedException {
+        return projectCommand("/estimate", args);
+    }
+
+    @Command(name = "export", description = "Save a project's analysis and diagram locally.")
+    int exportIssue(@Parameters(arity = "1") String number) throws IOException, InterruptedException {
+        String auth = chatToken();
+        spec.commandLine().getOut().println(export((path, body, key) -> request(path, body, key, auth), number,
+                Path.of("project-exports")));
+        return 0;
+    }
+
+    static String export(InteractiveChat.Api api, String number, Path root) throws IOException, InterruptedException {
+        if (!number.matches("[1-9][0-9]{0,8}")) return "Укажите номер задачи, например /export 1.";
+        JsonNode files;
+        try {
+            files = api.request("project/issues/" + number + "/artifacts", null, null);
+        } catch (CliFailure failure) {
+            if (failure.status == 404) return "Документ ещё не готов. Проверьте /progress " + number + ".";
+            throw failure;
+        }
+        String markdown = files.path("markdown").asText("");
+        String diagram = files.path("diagram").asText("");
+        if (markdown.isBlank() || diagram.isBlank()) return "Документ неполный. Проверьте /progress " + number + ".";
+        try {
+            Files.createDirectories(root);
+            var folder = Files.createTempDirectory(root, "issue-" + number + "-");
+            Files.writeString(folder.resolve("analysis.md"), markdown, java.nio.file.StandardOpenOption.CREATE_NEW);
+            Files.writeString(folder.resolve("diagram.mmd"), diagram, java.nio.file.StandardOpenOption.CREATE_NEW);
+            if (files.path("graph").path("steps").isArray()) {
+                Files.writeString(folder.resolve("diagram.html"), PlanDiagram.render(files),
+                        java.nio.file.StandardOpenOption.CREATE_NEW);
+                return "Файлы analysis.md, diagram.mmd и diagram.html сохранены в " + folder.toAbsolutePath().normalize();
+            }
+            return "Документ analysis.md и схема diagram.mmd сохранены в " + folder.toAbsolutePath().normalize();
+        } catch (IOException e) {
+            return "Не удалось записать файлы. Проверьте права на папку project-exports и свободное место.";
+        }
+    }
+
+    @Command(name = "approve", description = "Review or confirm approval.")
+    int approve(@Parameters(arity = "1..2", paramLabel = "NUMBER[-END] [CODE]") String[] args) throws IOException, InterruptedException {
+        return projectCommand("/approve", args);
+    }
+
+    @Command(name = "reject", description = "Review or confirm rejection.")
+    int reject(@Parameters(arity = "1..2", paramLabel = "NUMBER[-END] [CODE]") String[] args) throws IOException, InterruptedException {
+        return projectCommand("/reject", args);
+    }
+
+    @Command(name = "pause", description = "Pause new project steps.")
+    int pause() throws IOException, InterruptedException {
+        return projectCommand("/pause");
+    }
+
+    @Command(name = "resume", description = "Resume project steps.")
+    int resume() throws IOException, InterruptedException {
+        return projectCommand("/resume");
+    }
+
+    @Command(name = "sync", description = "Request GitHub synchronization.")
+    int sync() throws IOException, InterruptedException {
+        return projectCommand("/sync");
+    }
+
     @Command(name = "model", description = "Show the configured chat and embedding models.")
     int model() throws IOException, InterruptedException {
         return print(request("model", null, null));

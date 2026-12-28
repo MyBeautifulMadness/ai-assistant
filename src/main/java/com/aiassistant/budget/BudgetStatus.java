@@ -102,6 +102,11 @@ public record BudgetStatus(LocalDate day, String zone, Instant resetsAt, BigDeci
         return isPlanAllowed(PlanRouting.tariff(purpose, this));
     }
 
+    public String planSummary(Purpose purpose) {
+        var tariff = PlanRouting.tariff(purpose, this);
+        return isPlanAllowed(tariff) ? (tariff == ModelTariff.ASTRA ? "Astra" : "Sol") : planDecision(tariff);
+    }
+
     public boolean isAstraBackgroundAllowed() {
         return isPlanAllowed(ModelTariff.ASTRA);
     }

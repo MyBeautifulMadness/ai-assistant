@@ -3,6 +3,7 @@ package com.aiassistant.cli;
 import com.aiassistant.cli.AssistantCli.CliFailure;
 import com.aiassistant.interfaces.DialogCommand;
 import com.aiassistant.interfaces.MemoryCommand;
+import com.aiassistant.project.ProjectCommands;
 import com.aiassistant.contracts.common.Page;
 import com.aiassistant.contracts.memory.MemoryService.Fact;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -44,8 +45,9 @@ final class InteractiveChat {
         /budget            Расходы, резерв владельца и темп фоновой работы
         /limits            Остаток подписки Codex на 5 часов и неделю
         /host              Состояние сервисов после сна
+        /export номер      Сохранить документ и схему задачи в project-exports
         /help              Показать команды
-        /exit              Выйти из чата""";
+        /exit              Выйти из чата""" + "\n\n" + ProjectCommands.HELP;
 
     private final Api api;
     private final BufferedReader input;
@@ -93,8 +95,14 @@ final class InteractiveChat {
             return;
         }
         String[] parts = line.split("\\s+", 2);
+        if (ProjectCommands.recognizes(parts[0])) {
+            var response = api.request("project/command", JsonNodeFactory.instance.objectNode().put("command", line), null);
+            out.println(response.path("text").asText("Нет данных о проекте."));
+            return;
+        }
         String arg = parts.length == 1 ? "" : parts[1];
         switch (parts[0]) {
+            case "/export" -> out.println(AssistantCli.export(api, arg, java.nio.file.Path.of("project-exports")));
             case "/start", "/help" -> out.println(HELP);
             case "/model" -> out.println(api.request("model", null, null).path("text").asText("Нет данных о модели."));
             case "/context" -> context(arg);

@@ -5,6 +5,7 @@ import com.aiassistant.agent.TaskClassifier;
 import com.aiassistant.budget.OwnerActivity;
 import com.aiassistant.host.HostRecovery;
 import com.aiassistant.host.HostSchedule;
+import com.aiassistant.project.ProjectWindow;
 import com.aiassistant.contracts.agent.AgentRequest;
 import com.aiassistant.contracts.agent.AgentResult;
 import com.aiassistant.contracts.common.ContractException;
@@ -46,10 +47,13 @@ class JdbcTaskService implements TaskService {
     private final long deadlineMillis;
     private final HostSchedule schedule;
     private final HostRecovery recovery;
+    private final ProjectWindow project;
 
     JdbcTaskService(JdbcTemplate db, ConversationService conversations, ObjectMapper json, OwnerActivity activity,
             BudgetController budget,
-            @Value("${assistant.task.deadline:5m}") Duration deadline, HostSchedule schedule, HostRecovery recovery) {
+            @Value("${assistant.task.deadline:5m}") Duration deadline, HostSchedule schedule, HostRecovery recovery,
+            ProjectWindow project) {
+        this.project = project;
         this.schedule = schedule;
         this.recovery = recovery;
         this.db = db;
@@ -86,8 +90,9 @@ class JdbcTaskService implements TaskService {
         }
         UUID conversationId = request.getConversationId();
         if (db.queryForList("""
-                SELECT id FROM conversations WHERE owner_id = ? AND id = ? AND deleted_at IS NULL FOR KEY SHARE
-                """, UUID.class, ownerId, conversationId).isEmpty()) {
+                SELECT id FROM conversations WHERE owner_id = ? AND id = ? AND deleted_at IS NULL
+                    AND (project_id IS NULL OR ?) FOR KEY SHARE
+                """, UUID.class, ownerId, conversationId, estimate != null).isEmpty()) {
             throw error(ErrorCode.NOT_FOUND, "Диалог не найден.");
         }
         var inserted = db.query("""
@@ -122,7 +127,7 @@ class JdbcTaskService implements TaskService {
     public TaskView get(UUID ownerId, UUID taskId) {
         return db.query("""
             SELECT t.* FROM tasks t JOIN conversations c ON c.id = t.conversation_id
-            WHERE t.owner_id = ? AND t.id = ? AND c.deleted_at IS NULL
+            WHERE t.owner_id = ? AND t.id = ? AND c.deleted_at IS NULL AND c.project_id IS NULL
             """, this::view, ownerId, taskId)
             .stream().findFirst().orElseThrow(() -> error(ErrorCode.NOT_FOUND, "Task not found"));
     }
@@ -152,8 +157,13 @@ class JdbcTaskService implements TaskService {
                 WHERE t.status = 'QUEUED' AND NOT EXISTS (SELECT 1 FROM tasks WHERE status = 'RUNNING')
                   AND (t.source <> 'BACKGROUND' OR (? AND coalesce(t.estimate_ms, 0) <= ?
                     AND (t.resume_at IS NULL OR t.resume_at <= statement_timestamp())
+                    AND NOT EXISTS (
+                        SELECT 1 FROM project_task_links l WHERE l.task_id=t.id AND NOT EXISTS (
+                            SELECT 1 FROM project_dispatchable q WHERE q.task_id=t.id AND q.owner_id=t.owner_id
+                            AND q.owner_id=? AND lower(q.repository)=lower(?) AND q.last_success_at>=?))
                     AND NOT EXISTS (SELECT 1 FROM tasks other WHERE other.conversation_id = t.conversation_id
                         AND other.source = 'BACKGROUND' AND other.status = 'QUEUED'
+                        AND NOT EXISTS (SELECT 1 FROM project_task_links l WHERE l.task_id=other.id)
                         AND (other.created_at, other.id) < (t.created_at, t.id))))
                 ORDER BY (t.source = 'BACKGROUND'), t.created_at, t.id LIMIT 1 FOR UPDATE OF t SKIP LOCKED
             )
@@ -168,7 +178,8 @@ class JdbcTaskService implements TaskService {
                 var channel = Channel.valueOf(rs.getString("source"));
                 return new ClaimedTask(new AgentRequest(channel == Channel.BACKGROUND ? context.asBackground() : context,
                         rs.getString("text")), channel);
-            }, allowBackground, schedule.remainingMillis(now), deadlineMillis).stream().findFirst();
+            }, allowBackground, schedule.remainingMillis(now), project.owner(), project.repository(),
+                    project.freshSince(now), deadlineMillis).stream().findFirst();
     }
 
     @Override
@@ -212,7 +223,8 @@ class JdbcTaskService implements TaskService {
                     pause_reason=?, pause_count=pause_count+1
                 WHERE id=? AND source='BACKGROUND' AND status='RUNNING' AND pending_tool_index IS NULL
                     AND NOT EXISTS (SELECT 1 FROM llm_budget_calls b WHERE b.task_id=tasks.id
-                        AND b.state IN ('HELD','UNKNOWN'))
+                        AND (b.state IN ('HELD','UNKNOWN') OR (b.state='SETTLED' AND EXISTS (
+                            SELECT 1 FROM project_task_links l WHERE l.task_id=tasks.id))))
                 """, java.sql.Timestamp.from(retry), reason, taskId) == 1;
     }
 
@@ -224,7 +236,8 @@ class JdbcTaskService implements TaskService {
                 resume_at=statement_timestamp(), pause_reason='RESTART', pause_count=pause_count+1
             WHERE source='BACKGROUND' AND status='RUNNING' AND pending_tool_index IS NULL
                 AND NOT EXISTS (SELECT 1 FROM llm_budget_calls b WHERE b.task_id=tasks.id
-                    AND b.state IN ('HELD','UNKNOWN'))
+                    AND (b.state IN ('HELD','UNKNOWN') OR (b.state='SETTLED' AND EXISTS (
+                        SELECT 1 FROM project_task_links l WHERE l.task_id=tasks.id))))
             """);
         var error = new ErrorInfo(ErrorCode.INTERRUPTED, "Worker restarted; external effects may be unknown", false);
         return db.update("""

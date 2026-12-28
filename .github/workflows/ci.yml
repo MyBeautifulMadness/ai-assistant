@@ -28,3 +28,5 @@ jobs:
         env:
           BUDGET_TEST_DB_URL: jdbc:postgresql://127.0.0.1:55432/postgres
           BUDGET_TEST_DB_PASSWORD: ${{ github.run_id }}
+          PROJECT_TEST_DB_URL: jdbc:postgresql://127.0.0.1:55432/postgres
+          PROJECT_TEST_DB_PASSWORD: ${{ github.run_id }}

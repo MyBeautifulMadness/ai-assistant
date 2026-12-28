@@ -2,6 +2,7 @@ package com.aiassistant.budget;
 
 import com.aiassistant.host.HostRecovery;
 import com.aiassistant.host.HostSchedule;
+import com.aiassistant.project.ProjectWindow;
 import jakarta.annotation.PreDestroy;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
@@ -25,13 +26,15 @@ class BackgroundSampler {
     private final JdbcTemplate db;
     private final HostSchedule schedule;
     private final HostRecovery health;
+    private final ProjectWindow project;
     private final ZoneId zone;
     private final java.util.concurrent.ScheduledExecutorService timer = Executors.newSingleThreadScheduledExecutor(
             Thread.ofPlatform().daemon().name("background-utilization").factory());
     private long lastSlot = Long.MIN_VALUE;
 
-    BackgroundSampler(JdbcTemplate db, HostSchedule schedule, HostRecovery health,
+    BackgroundSampler(JdbcTemplate db, HostSchedule schedule, HostRecovery health, ProjectWindow project,
                       @Value("${assistant.budget.zone}") String zone) {
+        this.project = project;
         this.db = db;
         this.schedule = schedule;
         this.health = health;
@@ -62,10 +65,14 @@ class BackgroundSampler {
                 INSERT INTO background_observations (budget_day,slot,healthy,demand,owner_busy)
                 SELECT ?, ?, ? AND NOT EXISTS (SELECT 1 FROM tasks WHERE source='BACKGROUND'
                         AND status='QUEUED' AND pause_reason='LLM_UNAVAILABLE'),
-                    EXISTS (SELECT 1 FROM tasks WHERE source='BACKGROUND' AND status IN ('QUEUED','RUNNING')),
+                    EXISTS (SELECT 1 FROM tasks t WHERE source='BACKGROUND' AND status IN ('QUEUED','RUNNING')
+                            AND NOT EXISTS (SELECT 1 FROM project_task_links l WHERE l.task_id=t.id))
+                    OR EXISTS (SELECT 1 FROM project_dispatchable WHERE owner_id=? AND lower(repository)=lower(?)
+                            AND last_success_at>=?),
                     EXISTS (SELECT 1 FROM tasks WHERE source<>'BACKGROUND' AND status IN ('QUEUED','RUNNING'))
                 ON CONFLICT DO NOTHING
-                """, LocalDate.ofInstant(now, zone), slot, healthy);
+                """, LocalDate.ofInstant(now, zone), slot, healthy, project.owner(), project.repository(),
+                project.freshSince(now));
         lastSlot = slot;
     }
 }

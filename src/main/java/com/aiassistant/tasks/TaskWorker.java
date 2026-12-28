@@ -9,6 +9,7 @@ import com.aiassistant.contracts.task.ClaimedTask;
 import com.aiassistant.contracts.task.Channel;
 import com.aiassistant.contracts.task.TaskService;
 import com.aiassistant.observability.TaskTelemetry;
+import com.aiassistant.project.ProjectAnalysis;
 import io.opentelemetry.api.trace.SpanKind;
 import jakarta.annotation.PreDestroy;
 import org.slf4j.Logger;
@@ -32,11 +33,13 @@ class TaskWorker {
     private final DataSource dataSource;
     private final TaskService tasks;
     private final Agent agent;
+    private final ProjectAnalysis project;
     private final TaskTelemetry telemetry;
     private final Thread worker = Thread.ofVirtual().name("task-worker").unstarted(this::run);
     private volatile boolean stopping;
 
-    TaskWorker(DataSource dataSource, TaskService tasks, Agent agent, TaskTelemetry telemetry) {
+    TaskWorker(DataSource dataSource, TaskService tasks, Agent agent, TaskTelemetry telemetry, ProjectAnalysis project) {
+        this.project = project;
         this.dataSource = dataSource;
         this.tasks = tasks;
         this.agent = agent;
@@ -112,10 +115,12 @@ class TaskWorker {
                 var operation = telemetry.start("task.execute", SpanKind.INTERNAL, context)) {
             operation.field("task_source", claimed.getSource().name());
             AgentResult result = null;
+            ProjectAnalysis.Outcome analysis = null;
             ErrorInfo error = null;
             try {
                 if (!stopping) {
-                    result = agent.run(claimed.getRequest());
+                    analysis = project.runIfLinked(context).orElse(null);
+                    result = analysis == null ? agent.run(claimed.getRequest()) : analysis.result();
                 }
             } catch (ContractException exception) {
                 error = exception.getError();
@@ -136,7 +141,8 @@ class TaskWorker {
                     error = new ErrorInfo(ErrorCode.INTERNAL_ERROR, "Agent returned an invalid result", false);
                 }
                 if (error == null) {
-                    tasks.succeed(context.getTaskId(), result);
+                    if (analysis == null) tasks.succeed(context.getTaskId(), result);
+                    else project.finish(context.getTaskId(), analysis);
                     operation.field("chat_iterations", result.getIterations());
                     operation.success();
                 } else {

@@ -54,7 +54,7 @@ class JdbcConversationService implements ConversationService {
     @Override
     public Conversation get(UUID ownerId, UUID conversationId) {
         return db.query("""
-            SELECT * FROM conversations WHERE owner_id = ? AND id = ? AND deleted_at IS NULL
+            SELECT * FROM conversations WHERE owner_id = ? AND id = ? AND deleted_at IS NULL AND project_id IS NULL
             """, CONVERSATION, ownerId, conversationId).stream().findFirst()
             .orElseThrow(JdbcConversationService::notFound);
     }
@@ -108,7 +108,7 @@ class JdbcConversationService implements ConversationService {
     @Override
     public Page<Conversation> list(UUID ownerId, PageRequest page) {
         return window(db.query("""
-            SELECT * FROM conversations WHERE owner_id = ? AND deleted_at IS NULL
+            SELECT * FROM conversations WHERE owner_id = ? AND deleted_at IS NULL AND project_id IS NULL
             ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?
             """, CONVERSATION, ownerId, page.getLimit() + 1, page.getOffset()), page);
     }

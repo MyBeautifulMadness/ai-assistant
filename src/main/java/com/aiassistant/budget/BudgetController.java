@@ -250,6 +250,16 @@ public class BudgetController {
                 throw new ContractException(new ErrorInfo(ErrorCode.RATE_LIMITED,
                         "Фоновый вызов отложен до завершения поручения владельца.", true));
             }
+            // Metadata and quota probes may take time. Recheck the project at the last admission
+            // boundary and never allow a changed gateway alias to fall back to a paid API route.
+            if (background && Boolean.TRUE.equals(db.queryForObject("""
+                    SELECT EXISTS (SELECT 1 FROM project_task_links l WHERE l.task_id=? AND
+                        (? OR NOT EXISTS (SELECT 1 FROM project_dispatchable q
+                            WHERE q.task_id=l.task_id AND q.status='RUNNING' AND q.owner_id=?)))
+                    """, Boolean.class, context.getTaskId(), purpose == null, context.getOwnerId()))) {
+                throw new ContractException(new ErrorInfo(ErrorCode.RATE_LIMITED,
+                        "Жду действующего разрешения проекта и маршрута подписки.", true));
+            }
             BigDecimal available = background ? budget.backgroundAvailableUsd() : budget.availableUsd();
             if (budget.blocked()) throw tariffExceeded();
             if (background) checkBackgroundPause(budget.getBackgroundPause());

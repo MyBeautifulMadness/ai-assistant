@@ -17,6 +17,8 @@ import com.aiassistant.context.ContextReportService;
 import com.aiassistant.host.HostRecovery;
 import com.aiassistant.interfaces.DialogCommand;
 import com.aiassistant.interfaces.MemoryCommand;
+import com.aiassistant.project.ProjectCommands;
+import com.aiassistant.project.ProjectQuestions;
 import com.fasterxml.jackson.databind.JsonNode;
 import jakarta.annotation.PreDestroy;
 import org.slf4j.Logger;
@@ -55,7 +57,7 @@ class TelegramBot {
         /status — последняя задача и её результат
         /status номер — открыть задачу из /tasks
         Для сообщения с начальным / используйте //.
-        """;
+        """ + "\n" + ProjectCommands.HELP;
     private final TelegramClient client;
     private final OwnerIdentity identity;
     private final ConversationService conversations;
@@ -68,6 +70,9 @@ class TelegramBot {
     private final HostRecovery host;
     private final ContextReportService contextReports;
     private final CostReportService costReports;
+    private final ProjectCommands projects;
+    private final ProjectQuestions questions;
+    private Instant checkQuestions = Instant.MIN;
     private final UUID owner;
     private final long destination;
     private final Thread polling = Thread.ofVirtual().name("telegram-bot").unstarted(this::poll);
@@ -78,7 +83,10 @@ class TelegramBot {
 
     TelegramBot(TelegramClient client, OwnerIdentity identity, ConversationService conversations, TaskService tasks,
             TelegramTasks telegram, ModelInfoService models, MemoryService memory, BudgetController budget,
-            SubscriptionMonitor subscription, HostRecovery host, ContextReportService contextReports, CostReportService costReports) {
+            SubscriptionMonitor subscription, HostRecovery host, ContextReportService contextReports, CostReportService costReports,
+            ProjectCommands projects, ProjectQuestions questions) {
+        this.questions = questions;
+        this.projects = projects;
         this.costReports = costReports;
         this.contextReports = contextReports;
         this.host = host;
@@ -116,6 +124,7 @@ class TelegramBot {
             try {
                 deliverResults();
                 deliverBudgetNotice();
+                deliverQuestions(Instant.now());
                 if (Duration.between(lastUpdate, Instant.now()).toDays() >= 6) {
                     offset = null;
                 }
@@ -172,7 +181,7 @@ class TelegramBot {
                     }
                     return;
                 }
-                reply = command(input);
+                reply = command(input, update);
             } catch (ContractException e) {
                 reply = e.getError().getMessage();
             } catch (IllegalArgumentException e) {
@@ -192,6 +201,19 @@ class TelegramBot {
             budget.budgetNoticeSent(notice);
         } catch (TelegramClient.Failure failure) {
             LOG.warn("Telegram budget notice delivery failed, will retry after lease expiry");
+        }
+    }
+
+    void deliverQuestions(Instant now) throws InterruptedException {
+        if (now.isBefore(checkQuestions)) return;
+        checkQuestions = now.plusSeconds(30);
+        try {
+            var notice = questions.claim(owner, now);
+            if (notice == null) return;
+            client.send(destination, notice.text());
+            questions.sent(notice);
+        } catch (TelegramClient.Failure | RuntimeException e) {
+            LOG.warn("Project questions pending after {}", e.getClass().getSimpleName());
         }
     }
 
@@ -217,8 +239,9 @@ class TelegramBot {
         }
     }
 
-    private String command(String text) {
+    private String command(String text, long update) {
         var parts = text.strip().split("\\s+", 2);
+        if (ProjectCommands.recognizes(parts[0])) return projects.telegram(owner, text, update);
         String arg = parts.length == 2 ? parts[1] : "";
         return switch (parts[0]) {
             case "/start", "/help" -> HELP;
