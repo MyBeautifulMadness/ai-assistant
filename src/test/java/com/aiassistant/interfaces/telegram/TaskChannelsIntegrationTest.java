@@ -225,9 +225,56 @@ class TaskChannelsIntegrationTest {
         exercisePlanRevisions(exhaust, developer, rejectLast, false);
     }
 
-    private void exercisePlanRevisions(boolean exhaust, DevelopmentFixture developer, boolean rejectLast,
-                                       boolean failChecks) throws Exception {
+    @Test
+    void discoversOneIdeaThroughSolAndShowsTheSameDraftInBothInterfaces() throws Exception {
         prepareDatabase();
+        var github=mockGameRepo(null);
+        var limits=mock(SubscriptionMonitor.class);
+        when(limits.current()).thenAnswer(call->{
+            var now=Instant.now();
+            return new SubscriptionLimits(SubscriptionLimits.State.CURRENT,"UTC",new SubscriptionLimits.Sample(
+                    now,"plus",new SubscriptionLimits.Window(5,now.plusSeconds(6000)),
+                    new SubscriptionLimits.Window(10,now.plusSeconds(68000)),true),null);
+        });
+        try (var gateway=new DemoGateway(false,true)) {
+            gateway.replies.add(answer("""
+                    {"title":"Проверить цену маршрута","goal":"Показать игроку стоимость маршрута до хода.",
+                    "criteria":["Пустая клетка отображает цену.","Путь через стену недоступен."],"blockedBy":[1],
+                    "reason":"В правилах описано перемещение.","source":"docs/GDD.md","parts":2}
+                    """));
+            var builder=new SpringApplicationBuilder(AssistantApplication.class);
+            builder.initializers(ctx->{
+                var beans=(GenericApplicationContext) ctx;
+                beans.registerBean("fakeGitHub",com.aiassistant.integrations.PublicApiHttp.class,()->github,bd->bd.setPrimary(true));
+                beans.registerBean("fakeLimits",SubscriptionMonitor.class,()->limits,bd->bd.setPrimary(true));
+            });
+            try (var app=launch(builder,true,false,"--assistant.project.repository=team/game",
+                    "--assistant.project.ideas-enabled=true","--assistant.project.issues-token=",
+                    "--assistant.project.delivery-enabled=false","--assistant.llm.window-tokens=32768",
+                    "--assistant.budget.zone=UTC","--assistant.llm.base-url="+gateway.baseUrl(),
+                    "--assistant.llm.api-key=demo-virtual-key","--assistant.host.from=00:00",
+                    "--assistant.host.until=00:00","--assistant.host.buffer=0s")) {
+                var db=app.getBean(JdbcTemplate.class);
+                var api=api(app);
+                for (int i=0;i<200 && db.queryForObject("SELECT count(*) FROM tasks WHERE status IN ('FAILED','SUCCEEDED')",Integer.class)==0;i++)
+                    Thread.sleep(100);
+                assertThat(db.queryForList("SELECT status FROM tasks",String.class)).containsExactly("SUCCEEDED");
+                assertThat(db.queryForList("SELECT routing_reason FROM llm_budget_calls WHERE state='SETTLED'",String.class))
+                        .containsExactly("BACKLOG");
+                assertThat(projectCommand(api,"/ideas")).contains("Идея №1");
+                var draft=projectCommand(api,"/idea 1");
+                assertThat(draft).contains("Проверить цену маршрута","/accept 1");
+                var client=mock(TelegramClient.class);
+                bot(app,client).handleUpdate(145,message(TELEGRAM_USER,TELEGRAM_USER,"private","/idea 1"));
+                verify(client).send(TELEGRAM_USER,draft);
+                assertThat(projectCommand(api,"/accept 1")).contains("PROJECT_ISSUES_TOKEN");
+                assertThat(db.queryForList("SELECT decision FROM project_backlog",String.class)).containsExactly("PROPOSED");
+                assertThat(db.queryForList("SELECT state FROM project_ideas",String.class)).containsExactly("PENDING");
+            }
+        }
+    }
+
+    private com.aiassistant.integrations.PublicApiHttp mockGameRepo(DevelopmentFixture developer) throws Exception {
         var github = mock(com.aiassistant.integrations.PublicApiHttp.class);
         var meta = json.readTree("{\"full_name\":\"team/game\",\"id\":123,\"has_issues\":true}");
         var issues = json.readTree("""
@@ -259,6 +306,13 @@ class TaskChannelsIntegrationTest {
             if (path.endsWith("/team/game")) return meta;
             throw new AssertionError("Unexpected GitHub resource " + path);
         });
+        return github;
+    }
+
+    private void exercisePlanRevisions(boolean exhaust, DevelopmentFixture developer, boolean rejectLast,
+                                       boolean failChecks) throws Exception {
+        prepareDatabase();
+        var github=mockGameRepo(developer);
         var limits = mock(SubscriptionMonitor.class);
         when(limits.current()).thenAnswer(call -> {
             var now = Instant.now();

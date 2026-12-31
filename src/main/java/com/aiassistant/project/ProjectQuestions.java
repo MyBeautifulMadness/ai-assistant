@@ -152,7 +152,27 @@ public class ProjectQuestions {
                 """, this::item, owner, window.repository(), window.freshSince(now), Timestamp.from(now),
                 token, Timestamp.from(now.plusSeconds(120)), Timestamp.from(now));
         rows.sort(java.util.Comparator.comparingLong(Item::id));
-        return rows.isEmpty() ? null : new Notice(token, format(rows));
+        if (!rows.isEmpty()) return new Notice(token,format(rows));
+        if (!window.ideasEnabled()) return null;
+        var ideas=db.query("""
+                UPDATE project_ideas i SET notice_token=?,retry_at=?
+                WHERE i.id=(
+                    SELECT x.id FROM project_ideas x JOIN github_projects p ON p.id=x.project_id
+                    WHERE p.owner_id=? AND lower(p.repository)=lower(?) AND NOT p.paused
+                      AND p.sync_token IS NULL AND p.last_error IS NULL AND p.last_success_at>=?
+                      AND x.state IN ('PENDING','DENIED','HOLD','LINKED') AND x.notified_at IS NULL
+                      AND (x.retry_at IS NULL OR x.retry_at<=?)
+                    ORDER BY x.id LIMIT 1 FOR UPDATE OF x SKIP LOCKED)
+                RETURNING i.id,i.draft->>'title',i.draft->>'goal',i.state,i.issue_number
+                """,(r,n)->new Notice(token,"Предложение для бэклога №"+r.getInt(1)+" · "+r.getString(2)
+                +"\n"+switch (r.getString(4)) {
+                    case "DENIED" -> "GitHub отклонил публикацию. Проверьте право записи Issues и лимиты.";
+                    case "HOLD" -> "Нужна ручная сверка с GitHub. Автоматического повтора не будет.";
+                    case "LINKED" -> "Опубликовано и одобрено · /issue "+r.getInt(5);
+                    default -> r.getString(3)+"\nВ GitHub пока не опубликовано.";
+                }+"\n/idea "+r.getInt(1)+" — подробности"),
+                token,Timestamp.from(now.plusSeconds(120)),owner,window.repository(),window.freshSince(now),Timestamp.from(now));
+        return ideas.isEmpty()?null:ideas.getFirst();
     }
 
     public void sent(Notice notice) {
@@ -160,5 +180,9 @@ public class ProjectQuestions {
                 UPDATE project_questions SET notified_at=now(),notice_token=NULL,retry_at=NULL
                 WHERE notice_token=? AND answer IS NULL
                 """, notice.token());
+        db.update("""
+                UPDATE project_ideas SET notified_at=now(),notice_token=NULL,retry_at=NULL
+                WHERE notice_token=? AND state IN ('PENDING','DENIED','HOLD','LINKED')
+                """,notice.token());
     }
 }

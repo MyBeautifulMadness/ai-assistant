@@ -46,7 +46,14 @@ class ProjectSources {
     }
 
     ObjectNode read(String repo, long expectedId, Instant deadline, JsonNode issue) {
-        var selected = skills(issue);
+        return read(repo,expectedId,deadline,skills(issue),false);
+    }
+
+    ObjectNode backlog(String repo,long expectedId,Instant deadline) {
+        return read(repo,expectedId,deadline,List.of(),true);
+    }
+
+    private ObjectNode read(String repo,long expectedId,Instant deadline,List<String> selected,boolean discovery) {
         var metadata = github.resource(repo, "", deadline);
         if (!repo.equalsIgnoreCase(metadata.path("full_name").asText())
                 || metadata.path("id").asLong(-1) != expectedId) throw invalidResponse();
@@ -59,7 +66,7 @@ class ProjectSources {
         var result = json.createObjectNode().put("base", base);
         var files = new TreeMap<String, JsonNode>();
         var paths = result.putArray("codePaths");
-        int size = 0, skillBytes = 0;
+        int size = 0, skillBytes = 0, sampled = 0;
         for (var entry : listing.path("tree")) {
             String name = entry.path("path").asText();
             boolean regular = "blob".equals(entry.path("type").asText()) && "100644".equals(entry.path("mode").asText());
@@ -75,6 +82,11 @@ class ProjectSources {
             } else if (regular && name.matches("(game|tests)/[a-zA-Z0-9_./-]{1,120}\\.(cs|tscn|csproj|godot|gd)")) {
                 if (paths.size() < 60) paths.add(name);
                 else result.put("codePathsTruncated", true);
+                if (discovery && sampled<6 && name.endsWith(".cs") && entry.path("size").asInt(-1)>0
+                        && entry.path("size").asInt()<=24000 && !name.contains("..")) {
+                    files.put(name,entry);
+                    sampled++;
+                }
             }
         }
         if (!files.keySet().containsAll(REQUIRED)) throw invalidResponse();
@@ -94,7 +106,12 @@ class ProjectSources {
                 if (bytes.length != file.getValue().path("size").asInt()) throw invalidResponse();
                 String text = StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes)).toString();
                 if (text.isBlank() || text.indexOf(0) >= 0) throw invalidResponse();
-                (selected.contains(file.getKey()) ? skills : documents).put(file.getKey(), text);
+                if (discovery && file.getKey().endsWith(".cs")) {
+                    var hints=text.lines().map(String::strip).filter(line->line.length()<=180
+                            && line.matches("(?i).*\\b(TODO|FIXME|NotImplementedException)\\b.*")
+                            && DevlogReport.safe(repo,line)).limit(3).toList();
+                    if (!hints.isEmpty()) documents.put(file.getKey(),String.join("\n",hints));
+                } else (selected.contains(file.getKey()) ? skills : documents).put(file.getKey(), text);
             } catch (IllegalArgumentException | CharacterCodingException ex) {
                 throw invalidResponse();
             }

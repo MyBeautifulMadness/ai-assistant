@@ -55,7 +55,7 @@ public final class PlanRouting {
             case ANALYSIS -> background != null && (background.getRoutingMode() != Mode.NORMAL
                     || background.backgroundAvailableUsd().compareTo(ModelTariff.ASTRA.shortRequestReserve()) < 0)
                     ? ModelTariff.SOL : ModelTariff.ASTRA;
-            case PLAN_REVISION_SOL, PLAN_REVIEW_SOL, GENERAL, DEVELOPMENT, EXTRACTION, COMPACTION -> ModelTariff.SOL;
+            case PLAN_REVISION_SOL, PLAN_REVIEW_SOL, GENERAL, DEVELOPMENT, EXTRACTION, COMPACTION, BACKLOG -> ModelTariff.SOL;
         };
     }
 

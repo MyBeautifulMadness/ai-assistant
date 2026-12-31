@@ -139,18 +139,112 @@ class DevelopmentContextTest {
         assertThat(page.path("text").asText()).isEqualTo(value.substring(0,value.offsetByCodePoints(0,end)));
         assertThat(end).isBetween(128,15799);
         var reply=request(path).put("summary","Сверить итог");
-        var next=DevelopmentContext.advance(first,DevelopmentContext.requested(reply,tree,true),report,"Сверить итог");
+        var next=DevelopmentContext.advance(first,DevelopmentContext.selection(reply,tree,true),report,"Сверить итог");
         var restored=json.readValue(json.writeValueAsBytes(next),Request.class);
         var second=builder.pack(input,tree,scope,List.of(),restored);
         var body=json.readTree(second.messages().getLast().getContent());
         assertThat(body.path("readingNotes").asText()).isEqualTo("Сверить итог");
         assertThat(body.path("readOnly").path(path).path("start").asInt()).isEqualTo(end);
-        assertThat(DevelopmentContext.advance(restored,List.of(path),second.report(),"")).isNull();
+        assertThat(DevelopmentContext.advance(restored,DevelopmentContext.selection(reply,tree,true),second.report(),"")).isNull();
         assertThatThrownBy(() -> DevelopmentPatch.parse(json,
                 "{\"summary\":\"change\",\"blocked\":null,\"files\":[{\"path\":\"tests/huge.md\",\"content\":\"replacement\"}]}",
                 tree,second.report().visible())).hasMessageContaining("HIDDEN");
-        assertThatThrownBy(() -> DevelopmentContext.requested(request(path).put("summary","bad\nnotes"),tree,true))
+        assertThatThrownBy(() -> DevelopmentContext.selection(request(path).put("summary","bad\nnotes"),tree,true))
                 .isInstanceOf(ContractException.class);
+    }
+
+    @Test
+    void retainsDiagnosticTargetWhenSupplementaryFilesWouldDisplaceIt() throws Exception {
+        String path="scripts/collect-coverage.py";
+        var input=json.createObjectNode().put("diagnostics","COVERAGE: "+path+" (exit 1)")
+                .put("step","Исправь "+path).put("approvedStep","Допуск в CI").put("issue","й".repeat(9300));
+        var tree=Map.of(path,"x".repeat(5957),"scripts/merge-coverage.cs","x".repeat(11118),
+                "tests/Rules/RulesVersionTests.cs","x".repeat(525),"tests/pr-admission.md","ю".repeat(8622),
+                ".github/workflows/pr-checks.yml","a".repeat(14455),"tests/test_coverage_gate.py","a".repeat(6964),
+                "tests/prepare_admission_fixture.py","x".repeat(2800),"tests/pr-admission-evidence.md","л".repeat(3300));
+        var first=List.of("scripts/merge-coverage.cs","tests/Rules/RulesVersionTests.cs","tests/pr-admission.md",
+                ".github/workflows/pr-checks.yml");
+        var second=DevelopmentContext.extend(new Request(1,first),List.of(path,"tests/test_coverage_gate.py",
+                "tests/prepare_admission_fixture.py","tests/pr-admission-evidence.md"),List.of());
+        for (var req:List.of(new Request(1,first),second)) {
+            var prompt=builder.pack(input,tree,scope,List.of(),req);
+            var report=prompt.report();
+            assertThat(report.bytes()).isLessThanOrEqualTo(63000);
+            assertThat(report.tokens()).isLessThanOrEqualTo(32768-6144);
+            assertThat(report.focus()).isEqualTo(path);
+            assertThat(report.visible()).contains(path,"scripts/merge-coverage.cs");
+            var body=json.readTree(prompt.messages().getLast().getContent());
+            assertThat(body.path("files").path(path).asText()).isEqualTo(tree.get(path));
+            assertThat(report.pressure().slices()).isNotEmpty().doesNotContainKey(path);
+            for (var file:req.paths())
+                assertThat(body.path("files").has(file)^body.path("readOnly").has(file)).isTrue();
+        }
+    }
+
+    @Test
+    void failingPathOutranksOldRepairHintButNotExplicitSelection() {
+        String script="scripts/collect-coverage.py",client="game/Client/Main.cs";
+        var source=json.createObjectNode().put("step","Проверь "+script)
+                .put("diagnostics","COVERAGE: 11/51 (21.57%) < 70%. Uncovered: "+client+":18,19");
+        var tree=Map.of(client,"x".repeat(22000),script,"y".repeat(22000),"tests/report.md","z".repeat(35000));
+        var first=builder.pack(source,tree,scope,List.of(),new Request(1,List.of("tests/report.md"))).report();
+        assertThat(first.focus()).isEqualTo(client);
+        assertThat(first.visible()).contains(client).doesNotContain(script);
+        var explicit=new Request(2,List.of("tests/report.md",script),DevelopmentContext.Reading.NONE.focus(script));
+        var second=builder.pack(source,tree,scope,List.of(),explicit).report();
+        assertThat(second.focus()).isEqualTo(script);
+        assertThat(second.visible()).contains(script).doesNotContain(client);
+    }
+
+    @Test
+    void explicitEditReplacesFragmentWithoutGivingAnotherRoundOrRelaxingPathChecks() throws Exception {
+        String path="game/B.cs";
+        var tree=Map.of("game/A.cs","a".repeat(37000),path,"я".repeat(17000),"tests/empty.cs","");
+        var req=new Request(1,List.of("game/A.cs",path,"tests/empty.cs"));
+        var input=json.createObjectNode().put("step","Исправь game/A.cs");
+        var first=builder.pack(input,tree,scope,List.of(),req).report();
+        assertThat(first.pressure().slices()).containsKey(path);
+        var selection=DevelopmentContext.selection(request("edit:"+path),tree,true);
+        var next=DevelopmentContext.advance(req,selection,first,"Учти ограничения");
+        var restored=json.readValue(json.writeValueAsBytes(next),Request.class);
+        assertThat(restored.round()).isEqualTo(2);
+        assertThat(restored.reading().edit()).isEqualTo(path);
+        assertThat(restored.reading().offsets()).isEmpty();
+        var prompt=builder.pack(input,tree,scope,List.of(),restored);
+        assertThat(prompt.report().visible()).contains(path,"tests/empty.cs").doesNotContain("game/A.cs");
+        assertThat(json.readTree(prompt.messages().getLast().getContent()).path("editFile").asText()).isEqualTo(path);
+        assertThat(DevelopmentContext.advance(restored,selection,prompt.report(),"")).isNull();
+        var old=json.readValue("{\"offsets\":{\"game/B.cs\":120},\"notes\":\"checked\"}",DevelopmentContext.Reading.class);
+        assertThat(old.focus(path).offsets()).isEmpty();
+        assertThat(old.focus(path).notes()).isEqualTo("checked");
+        for (var invalid:List.of(request("edit:"+path,path),request("edit:game/A.cs","edit:"+path),
+                request("edit:game/../B.cs"),request("edit:.env"),request("edit:game/Absent.cs")))
+            assertThatThrownBy(() -> DevelopmentContext.selection(invalid,tree,true)).isInstanceOf(ContractException.class);
+    }
+
+    @Test
+    void tokenLimitAndCursorSurviveFullFilePriority() throws Exception {
+        var shortWindow=new DevelopmentContext(json,"system",16000);
+        var tree=Map.of("scripts/a.py","a ".repeat(6000),"scripts/b.py","b ".repeat(9000));
+        var reading=new DevelopmentContext.Reading(Map.of("scripts/b.py",200),"notes","scripts/a.py");
+        var request=new Request(2,List.of("scripts/a.py","scripts/b.py"),reading);
+        var prompt=shortWindow.pack(json.createObjectNode(),tree,scope,List.of(),request);
+        var report=prompt.report();
+        assertThat(report.pressure().excessBytes()).isZero();
+        assertThat(report.pressure().excessTokens()).isPositive();
+        assertThat(report.tokens()).isLessThanOrEqualTo(16000-6144);
+        assertThat(report.visible()).containsExactly("scripts/a.py");
+        assertThat(report.pressure().slices().get("scripts/b.py").start()).isEqualTo(200);
+        assertThat(json.readTree(prompt.messages().getLast().getContent()).path("readingNotes").asText()).isEqualTo("notes");
+    }
+
+    @Test
+    void unreachableHintDoesNotBlockExplicitSources() {
+        var input=json.createObjectNode().put("diagnostics","game/Huge.cs");
+        var result=builder.pack(input,Map.of("game/Huge.cs","x".repeat(64000),"tests/b.md","data"),
+                scope,List.of(),new Request(1,List.of("tests/b.md")));
+        assertThat(result.report().visible()).containsExactly("tests/b.md");
+        assertThat(result.report().bytes()).isLessThanOrEqualTo(63000);
     }
 
     @Test

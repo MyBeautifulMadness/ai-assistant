@@ -76,6 +76,8 @@ class AssistantCliTest {
         });
         var commands = java.util.List.of("/project", "/devlog", "/devlog 2026-12-30", "/backlog", "/backlog 2", "/issue 4", "/approve 1-5",
                 "/approve 1-5 123456", "/reject 4", "/pause", "/resume", "/sync", "/progress", "/progress 1",
+                "/ideas", "/ideas 2", "/idea 1", "/accept 1", "/accept 1 123456", "/decline 1", "/decline 1 654321",
+                "/refocus 1 scripts/a.py", "/refocus 1 scripts/a.py 123456",
                 "/questions", "/questions 1", "/answer 7 мой ответ", "/analysis 1", "/analysis 1 2", "/diagram 1",
                 "/review 1", "/codereview 1", "/codereview 1 2", "/pr 1", "/changes 1", "/rereview 1", "/rereview 1 123456", "/revise 1", "/revise 1 4", "/revise 1 4 123456");
         assertThat(chat("/help\n" + String.join("\n", commands) + "\n/exit\n")).isZero();

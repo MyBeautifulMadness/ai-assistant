@@ -1,6 +1,13 @@
 package com.aiassistant.project;
 
 import com.aiassistant.config.OwnerIdentity;
+import com.aiassistant.contracts.common.ExecutionContext;
+import com.aiassistant.contracts.llm.ChatRequest;
+import com.aiassistant.contracts.llm.ChatResponse;
+import com.aiassistant.contracts.llm.FinishReason;
+import com.aiassistant.contracts.llm.LlmClient;
+import com.aiassistant.contracts.llm.Message;
+import com.aiassistant.contracts.llm.Role;
 import com.aiassistant.contracts.task.TaskService;
 import com.aiassistant.contracts.task.TaskView;
 import com.aiassistant.host.HostRecovery;
@@ -22,6 +29,7 @@ import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 
@@ -61,16 +69,33 @@ class ProjectStoreTest {
         store = new ProjectStore(db, new DataSourceTransactionManager(source), json);
         when(identity.configuredOwner()).thenReturn(Optional.of(owner));
         project = new ProjectService(identity, github, store, REPO, Duration.ofMinutes(15));
-        var tx = new DataSourceTransactionManager(source);
+        configure(false);
+    }
+
+    private ProjectWindow window;
+    private void configure(boolean enabled) {
+        configure(enabled,null);
+    }
+
+    private void configure(boolean enabled,DevelopmentGit git) {
+        if (scheduler!=null) scheduler.stop();
+        var tx = new DataSourceTransactionManager(db.getDataSource());
         var hours = new HostSchedule("UTC", "00:00", "00:00", Duration.ZERO);
         when(recovery.backgroundReady(any())).thenReturn(true);
         when(recovery.status()).thenReturn(mock(HostRecovery.Report.class));
-        var window = new ProjectWindow(identity, hours, recovery, REPO, Duration.ofMinutes(15), true, false, false, Duration.ofMinutes(5));
-        scheduler = new ProjectScheduler(db, tx, window, identity, tasks, admission, mock(ProjectDeveloper.class), true, "", "");
+        window = new ProjectWindow(identity, hours, recovery, REPO, Duration.ofMinutes(15), true, git!=null, false, enabled, Duration.ofMinutes(5));
+        var developer=git==null ? mock(ProjectDeveloper.class) : new ProjectDeveloper(db,admission,window,git,
+                mock(com.aiassistant.sandbox.DevelopmentSandbox.class),github,json,mock(LlmClient.class),"sol",32768);
+        var controls = new ProjectControls(db, tx, window, json, tasks,developer);
+        ideas = new ProjectIdeas(db, tx, window, project, controls, json, writer);
+        scheduler = new ProjectScheduler(db, tx, window, identity, tasks, admission, developer, ideas, "Asia/Tomsk", true, "", "");
         questions = new ProjectQuestions(db, json, tx, window, "Asia/Tomsk", "18:00", "22:00", true);
-        commands = new ProjectCommands(project, new ProjectControls(db, tx, window, json, tasks), new ProjectProgress(project, scheduler, db, json),
-                questions, mock(ProjectDevlog.class), mock(ProjectDelivery.class), "Asia/Tomsk");
+        commands = new ProjectCommands(project, controls, new ProjectProgress(project, scheduler, db, json),
+                questions, mock(ProjectDevlog.class), mock(ProjectDelivery.class), ideas, "Asia/Tomsk");
     }
+
+    private ProjectIdeas ideas;
+    private final DeliveryGitHub writer=mock(DeliveryGitHub.class);
 
     @AfterEach
     void clean() {
@@ -91,10 +116,289 @@ class ProjectStoreTest {
         return new GitHubIssues.Snapshot(7000000000L, List.of(issues));
     }
 
+    private static final BacklogIdea IDEA=new BacklogIdea("Сравнение маршрутов бойца",
+            "До хода можно сравнить две доступные клетки.",
+            List.of("Доступная клетка показывает цену шага.","За край поля маршрут не строится."),
+            List.of(1),"docs/GDD.md","Подходит для наглядной проверки расхода действий.",2);
+
+    private void stageIdea() {
+        configure(true);
+        when(writer.configured()).thenReturn(true);
+        when(github.read(REPO)).thenReturn(snapshot(issue(1,"first")));
+        project.sync(owner);
+        UUID workspace=UUID.randomUUID();
+        when(identity.workspaceFor(owner)).thenReturn(Optional.of(workspace));
+        db.update("INSERT INTO workspaces(id,owner_id,label) VALUES (?,?,'test')",workspace,owner);
+        when(admission.check(ChatRequest.Purpose.BACKLOG)).thenReturn(new ProjectAdmission.Decision(true,"Sol"));
+        when(tasks.submitBackground(eq(owner),any(),anyString(),anyString(),any())).thenAnswer(call->{
+            UUID id=UUID.randomUUID();
+            db.update("""
+                    INSERT INTO tasks(id,owner_id,conversation_id,workspace_id,source,idempotency_key,text,trace_id)
+                    VALUES (?,?,?,?,'BACKGROUND',?,?,repeat('a',32))
+                    """,id,owner,call.getArgument(1),workspace,call.getArgument(3),call.getArgument(2));
+            var job=mock(TaskView.class);
+            when(job.getId()).thenReturn(id);
+            return job;
+        });
+        commands.cli(owner,"/pause");
+        scheduler.tick();
+        verifyNoInteractions(tasks);
+        commands.cli(owner,"/resume");
+        scheduler.tick();
+        scheduler.tick();
+        verify(tasks,times(1)).submitBackground(eq(owner),any(),anyString(),anyString(),any());
+        var task=db.queryForObject("SELECT task_id FROM project_idea_runs",UUID.class);
+        var chat=db.queryForObject("SELECT conversation_id FROM tasks WHERE id=?",UUID.class,task);
+        var ctx=new ExecutionContext(owner,chat,task,"a".repeat(32),workspace,"/workspace",Instant.now().plusSeconds(120)).asBackground();
+        db.update("UPDATE tasks SET status='RUNNING',started_at=now(),deadline=now()+interval '2 minutes' WHERE id=?",task);
+        var model=mock(LlmClient.class);
+        var docs=mock(ProjectSources.class);
+        var snapshot=json.createObjectNode().put("base","a".repeat(40));
+        snapshot.putObject("documents").put("docs/GDD.md","Поле и движение");
+        snapshot.putArray("codePaths").add("game/Rules/Unit.cs");
+        when(docs.backlog(eq(REPO),eq(7000000000L),any())).thenReturn(snapshot);
+        when(model.chat(any(),eq(ctx))).thenAnswer(call->{
+            var request=call.getArgument(0,ChatRequest.class);
+            assertThat(request.purpose()).isEqualTo(ChatRequest.Purpose.BACKLOG);
+            assertThat(request.getTools()).isEmpty();
+            assertThat(request.getMessages().getLast().getContent()).contains("Поле и движение","first","game/Rules/Unit.cs");
+            db.update("INSERT INTO llm_budget_days(budget_day,limit_usd) VALUES (current_date,35)");
+            String route=com.aiassistant.budget.PlanRouting.planningRoute(ChatRequest.Purpose.BACKLOG,true);
+            db.update("""
+                    INSERT INTO llm_budget_calls(id,budget_day,task_id,workload,model,operation,started_at,finished_at,
+                        state,maximum_usd,cost_usd) VALUES (gen_random_uuid(),current_date,?,'BACKGROUND',?,'CHAT',
+                        now(),now(),'SETTLED',1,0.01)
+                    """,task,route);
+            return new ChatResponse(new Message(Role.ASSISTANT,json.writeValueAsString(IDEA),List.of(),null),FinishReason.STOP,null,route);
+        });
+        var discovery=new BacklogDiscovery(db,json,window,admission,docs,model,"test",32768);
+        discovery.finish(task,discovery.run(ctx));
+        db.update("UPDATE tasks SET status='SUCCEEDED',finished_at=now(),answer='ok',iterations=1 WHERE id=?",task);
+        assertThat(commands.cli(owner,"/ideas")).contains("Идея №1",IDEA.title());
+        assertThat(commands.cli(owner,"/idea 1")).contains(IDEA.reason(),IDEA.body(),"Сложность");
+        verify(writer,never()).createIssue(any(),any());
+    }
+
+    @Test
+    void ideaRequiresSameChannelConfirmationThenExactGithubReceiptAndDependencies() throws Exception {
+        stageIdea();
+        var evening=Instant.now().atZone(java.time.ZoneId.of("Asia/Tomsk")).withHour(19).toInstant();
+        db.update("UPDATE github_projects SET last_success_at=greatest(now(),?)",java.sql.Timestamp.from(evening));
+        assertThat(questions.claim(owner,evening.minusSeconds(7200))).isNull();
+        var notice=questions.claim(owner,evening);
+        assertThat(notice.text()).contains("/idea 1");
+        questions.sent(notice);
+        assertThat(questions.claim(owner,evening.plusSeconds(180))).isNull();
+        db.update("UPDATE github_projects SET last_success_at=now()");
+        var confirmation=confirm("/accept 1");
+        assertThat(commands.telegram(owner,confirmation,101)).contains("недействителен");
+        assertThat(commands.cli(owner,confirmation)).contains("одобрена");
+        var created=issue(14,IDEA.body(),1);
+        created.content().put("title",IDEA.title()).putArray("labels");
+        when(github.read(REPO)).thenReturn(snapshot(issue(1,"first")),snapshot(issue(1,"first"),created));
+        when(writer.createIssue(REPO,IDEA)).thenReturn(json.createObjectNode().put("number",14)
+                .put("id",created.id()).put("repository_url","https://api.github.com/repos/"+REPO)
+                .put("title",IDEA.title()).put("body",IDEA.body()));
+        ideas.publishOne();
+        for (int i=0;i<100 && project.status(owner).approved()==0;i++) Thread.sleep(25);
+        assertThat(project.issue(owner,14).decision()).isEqualTo("APPROVED");
+        assertThat(commands.cli(owner,"/idea 1")).contains("/issue 14");
+        db.update("UPDATE github_projects SET last_success_at=greatest(now(),?)",java.sql.Timestamp.from(evening));
+        assertThat(questions.claim(owner,evening.plusSeconds(240)).text()).contains("Опубликовано","/issue 14");
+        assertThat(scheduler.next()).isNull();
+        ideas.publishOne();
+        verify(writer,times(1)).createIssue(REPO,IDEA);
+        verify(writer).addBlocker(REPO,14,8300000001L);
+        created.content().put("title","Чужая редакция");
+        project.sync(owner);
+        assertThat(project.issue(owner,14).decision()).isEqualTo("PROPOSED");
+    }
+
+    @Test
+    void delayedListingRetriesReadsOnlyAndLinksApprovedDraft() throws Exception {
+        stageIdea();
+        commands.cli(owner,confirm("/accept 1"));
+        var old=snapshot(issue(1,"first"));
+        var created=issue(13,IDEA.body(),1);
+        created.content().put("title",IDEA.title()).putArray("labels");
+        when(github.read(REPO)).thenReturn(old,old,snapshot(issue(1,"first"),created));
+        when(writer.createIssue(REPO,IDEA)).thenReturn(json.createObjectNode().put("number",13)
+                .put("id",created.id()).put("repository_url","https://api.github.com/repos/"+REPO)
+                .put("title",IDEA.title()).put("body",IDEA.body()));
+        ideas.publishOne();
+        for (int i=0;i<100 && project.status(owner).syncing();i++) Thread.sleep(25);
+        assertThat(commands.cli(owner,"/idea 1")).contains("жду сверки");
+        assertThat(project.status(owner).approved()).isZero();
+        db.update("UPDATE github_projects SET last_attempt_at=now()-interval '30 seconds'");
+        ideas.publishOne();
+        for (int i=0;i<100 && project.status(owner).syncing();i++) Thread.sleep(25);
+        assertThat(project.issue(owner,13).decision()).isEqualTo("APPROVED");
+        assertThat(commands.cli(owner,"/idea 1")).contains("передано в бэклог","/issue 13");
+        verify(writer,times(1)).createIssue(REPO,IDEA);
+        verify(writer,times(1)).addBlocker(REPO,13,8300000001L);
+    }
+
+    @Test
+    void expiredReceiptNeedsSeparateOwnerApprovalEvenAfterExactIssueAppears() {
+        stageIdea();
+        db.update("""
+                UPDATE project_ideas SET state='SENT',issue_number=13,github_id=8300000013,
+                    sent_at=now()-interval '3 minutes' WHERE id=1
+                """);
+        project.sync(owner);
+        assertThat(commands.cli(owner,"/idea 1")).contains("ручная проверка");
+        var created=issue(13,IDEA.body(),1);
+        created.content().put("title",IDEA.title()).putArray("labels");
+        when(github.read(REPO)).thenReturn(snapshot(issue(1,"first"),created));
+        project.sync(owner);
+        assertThat(project.issue(owner,13).decision()).isEqualTo("PROPOSED");
+        assertThat(commands.cli(owner,"/idea 1")).contains("ручная проверка");
+        commands.cli(owner,confirm("/approve 13"));
+        project.sync(owner);
+        assertThat(project.issue(owner,13).decision()).isEqualTo("APPROVED");
+        assertThat(commands.cli(owner,"/idea 1")).contains("передано в бэклог","/issue 13");
+        verify(writer,never()).createIssue(any(),any());
+    }
+
+    @Test
+    void rejectionAndStaleCodesCannotPublish() {
+        stageIdea();
+        assertThat(commands.telegram(owner,"/decline 1",100)).contains("10 минут");
+        var stale=confirm("/accept 1");
+        var reject=confirm("/decline 1");
+        assertThat(commands.cli(owner,stale)).contains("недействителен");
+        assertThat(commands.cli(owner,reject)).contains("отклонена");
+        ideas.publishOne();
+        verify(writer,never()).createIssue(any(),any());
+    }
+
+    @Test
+    void ambiguousIssuePostDoesNotRetryOrApprove() {
+        stageIdea();
+        commands.cli(owner,confirm("/accept 1"));
+        when(writer.createIssue(REPO,IDEA)).thenThrow(new DeliveryGitHub.Unavailable());
+        ideas.publishOne();
+        ideas.publishOne();
+        verify(writer,times(1)).createIssue(REPO,IDEA);
+        assertThat(commands.cli(owner,"/idea 1")).contains("ручная проверка");
+        assertThat(project.status(owner).approved()).isZero();
+    }
+
+    @Test
+    void incompleteDependencySyncDoesNotTransferApproval() {
+        stageIdea();
+        var id=db.queryForObject("SELECT id FROM project_ideas",Integer.class);
+        db.update("""
+                UPDATE project_ideas SET state='SENT',issue_number=15,github_id=8300000015,
+                    sent_at=now()-interval '10 seconds' WHERE id=?
+                """,id);
+        var created=issue(15,IDEA.body());
+        created.content().put("title",IDEA.title()).putArray("labels");
+        when(github.read(REPO)).thenReturn(snapshot(issue(1,"first"),created));
+        project.sync(owner);
+        assertThat(project.issue(owner,15).decision()).isEqualTo("PROPOSED");
+        assertThat(commands.cli(owner,"/idea 1")).contains("ручная проверка");
+    }
+
+    @Test
+    void accessDeniedRequiresExplicitReconfirmationAndDuplicatesBlockPublication() {
+        stageIdea();
+        commands.cli(owner,confirm("/accept 1"));
+        when(writer.createIssue(REPO,IDEA)).thenThrow(new DeliveryGitHub.IssueDenied());
+        ideas.publishOne();
+        ideas.publishOne();
+        assertThat(commands.cli(owner,"/ideas")).contains("права Issues");
+        commands.cli(owner,confirm("/accept 1"));
+        var duplicate=issue(16,"other");
+        duplicate.content().put("title","[G16] "+IDEA.title());
+        when(github.read(REPO)).thenReturn(snapshot(issue(1,"first"),duplicate));
+        ideas.publishOne();
+        verify(writer,times(1)).createIssue(REPO,IDEA);
+        assertThat(project.issue(owner,16).decision()).isEqualTo("PROPOSED");
+        assertThat(project.status(owner).approved()).isZero();
+    }
+
     private String confirm(String cmd) {
         String preview = commands.cli(owner, cmd);
         assertThat(preview).contains("10 минут");
         return preview.lines().toList().getLast();
+    }
+
+    @Test
+    void refocusPreviewsTheStoppedCommitAndResumesOnlyOnceOnTheSameRound() throws Exception {
+        var git=mock(DevelopmentGit.class);
+        configure(false,git);
+        when(github.read(REPO)).thenReturn(snapshot(issue(1,"Сборка")));
+        project.sync(owner);
+        commands.cli(owner,confirm("/approve 1"));
+        UUID workspace=UUID.randomUUID(),chat=UUID.randomUUID(),plan=UUID.randomUUID(),review=UUID.randomUUID();
+        UUID source=UUID.randomUUID(),stopped=UUID.randomUUID();
+        db.update("INSERT INTO workspaces(id,owner_id,label) VALUES (?,?,'test')",workspace,owner);
+        db.update("INSERT INTO conversations(id,owner_id,workspace_id,title) VALUES (?,?,?,'test')",chat,owner,workspace);
+        for (var id: List.of(plan,review,source,stopped)) db.update("""
+                INSERT INTO tasks(id,owner_id,conversation_id,workspace_id,source,idempotency_key,text,trace_id,
+                    status,started_at,deadline,finished_at,answer,iterations)
+                VALUES(?,?,?,?,'BACKGROUND',?,'part',repeat('a',32),'SUCCEEDED',now(),now()+interval '1 minute',now(),'ok',1)
+                """,id,owner,chat,workspace,id.toString());
+        db.update("""
+                INSERT INTO project_task_links(task_id,project_id,number,revision,decision_version)
+                SELECT ?,project_id,number,revision,decision_version FROM project_issue_versions WHERE number=1
+                """,plan);
+        db.update("""
+                INSERT INTO project_analyses(task_id,base_sha,sources,report,markdown,diagram,author_model)
+                VALUES(?,repeat('a',40),'{}','{"steps":["Сборка"],"checks":[{"n":1,"step":1}]}','plan','diagram','astra')
+                """,plan);
+        db.update("""
+                INSERT INTO project_task_links(task_id,project_id,number,revision,decision_version,stage,review_of)
+                SELECT ?,project_id,number,revision,decision_version,'PLAN_REVIEW',? FROM project_issue_versions WHERE number=1
+                """,review,plan);
+        db.update("INSERT INTO project_plan_reviews(task_id,reviewer_model,passed,report) VALUES(?,'sol',true,'{}')",review);
+        for (var id:List.of(source,stopped)) {
+            UUID previous=id.equals(source) ? null : source;
+            db.update("""
+                    INSERT INTO project_task_links(task_id,project_id,number,revision,decision_version,stage,dev_review,
+                                                   dev_turn,dev_retry_of,dev_context_source)
+                    SELECT ?,project_id,number,revision,decision_version,'DEVELOPMENT',?,1,?,?
+                    FROM project_issue_versions WHERE number=1
+                    """,id,review,previous,previous);
+            db.update("""
+                    INSERT INTO project_development_steps(task_id,commit_sha,outcome,summary,files,checks,context_info)
+                    VALUES(?,repeat('a',40),'BLOCKED','stop','[]','check',
+                           '{"round":2,"bytes":62000,"visible":[],"requested":["scripts/a.py"],"pressure":{"slices":{
+                             "scripts/a.py":{"start":0,"end":10,"total":30}}}}')
+                    """,id);
+            if (previous==null) db.update("""
+                    INSERT INTO project_context_requests(task_id,round_no,paths,origin)
+                    VALUES(?,2,'["scripts/a.py","tests/b.md"]','MODEL')
+                    """,id);
+        }
+        db.update("INSERT INTO llm_budget_days(budget_day,limit_usd) VALUES(current_date,35)");
+        db.update("""
+                INSERT INTO llm_budget_calls(id,budget_day,task_id,workload,model,operation,started_at,
+                    finished_at,state,maximum_usd,cost_usd,routing_reason)
+                VALUES(gen_random_uuid(),current_date,?,'BACKGROUND','sol','CHAT',now(),now(),'SETTLED',1.96,0.01,'DEVELOPMENT')
+                """,stopped);
+        when(git.load(any(),eq(REPO)))
+                .thenReturn(Map.of("scripts/a.py","x".repeat(64000),"tests/b.md","data"))
+                .thenReturn(Map.of("scripts/a.py","x".repeat(30000),"tests/b.md","y".repeat(34000)));
+        assertThat(commands.cli(owner,"/changes 1")).contains("Только чтение","/refocus 1");
+        assertThat(commands.cli(owner,"/refocus 1 ../secret")).contains("точный путь");
+        assertThat(commands.cli(owner,"/refocus 1 tests/b.md")).contains("Нет остановки");
+        assertThat(commands.cli(owner,"/refocus 1 scripts/a.py")).contains("не помещается целиком");
+        assertThat(scheduler.next()).isNull();
+        var confirm=confirm("/refocus 1 scripts/a.py");
+        assertThat(scheduler.next()).isNull();
+        assertThat(commands.telegram(owner,confirm,41)).contains("Код недействителен");
+        assertThat(commands.cli(owner,confirm)).contains("Планировщик продолжит");
+        assertThat(commands.cli(owner,confirm)).contains("Нет остановки");
+        var next=scheduler.next();
+        assertThat(next.contextSource()).isEqualTo(stopped);
+        assertThat(next.turn()).isOne();
+        assertThat(next.contextRound()).isEqualTo(2);
+        assertThat(db.queryForObject("SELECT reading->>'edit' FROM project_context_requests WHERE origin='OWNER'",String.class))
+                .isEqualTo("scripts/a.py");
+        assertThat(db.queryForObject("SELECT count(*) FROM llm_budget_calls",Integer.class)).isOne();
+        verifyNoInteractions(tasks);
     }
 
     @Test

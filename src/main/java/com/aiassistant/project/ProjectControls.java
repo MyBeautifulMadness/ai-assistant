@@ -1,6 +1,7 @@
 package com.aiassistant.project;
 
 import com.aiassistant.budget.PlanRouting;
+import com.aiassistant.contracts.common.ContractException;
 import com.aiassistant.contracts.task.Channel;
 import com.aiassistant.contracts.task.TaskService;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -24,9 +25,11 @@ class ProjectControls {
     private final ProjectWindow window;
     private final ObjectMapper json;
     private final TaskService tasks;
+    private final ProjectDeveloper developer;
 
     ProjectControls(JdbcTemplate db, PlatformTransactionManager transactions, ProjectWindow window, ObjectMapper json,
-                    TaskService tasks) {
+                    TaskService tasks,ProjectDeveloper developer) {
+        this.developer=developer;
         this.tasks = tasks;
         this.db = db;
         this.window = window;
@@ -37,7 +40,7 @@ class ProjectControls {
     record Request(UUID owner, String repository, Long update) {
         String channel() { return update == null ? "CLI" : "TELEGRAM"; }
     }
-    private record Project(UUID id, boolean paused, boolean syncing, boolean synced) {}
+    record Project(UUID id, boolean paused, boolean syncing, boolean synced) {}
     record Item(int number, int revision, String decision, long version, String title, String state) {
         String signature() { return number + ":" + revision + ":" + decision + ":" + version; }
     }
@@ -45,7 +48,7 @@ class ProjectControls {
         static Result problem(String text) { return new Result(List.of(), null, 0, text); }
     }
 
-    private Project lock(Request request) {
+    Project lock(Request request) {
         db.update("INSERT INTO github_projects(owner_id,repository) VALUES (?,?) ON CONFLICT DO NOTHING",
                 request.owner(), request.repository());
         return db.queryForObject("""
@@ -56,14 +59,14 @@ class ProjectControls {
                 rs.getBoolean(4)), request.owner(), request.repository());
     }
 
-    private boolean recordAction(UUID project, Request request, String action, String selection) {
+    boolean recordAction(UUID project, Request request, String action, String selection) {
         return db.update("""
                 INSERT INTO project_actions(project_id, channel, telegram_update, action, selection)
                 VALUES (?,?,?,?,?) ON CONFLICT (project_id, telegram_update) DO NOTHING
                 """, project, request.channel(), request.update(), action, selection) == 1;
     }
 
-    private int preview(UUID project, Request request, String action, String selection) {
+    int preview(UUID project, Request request, String action, String selection) {
         int challenge = random.nextInt(100000, 1000000);
         db.update("""
                 INSERT INTO project_previews(project_id,channel,action,selection,code,expires_at)
@@ -74,11 +77,74 @@ class ProjectControls {
         return challenge;
     }
 
-    private boolean consume(UUID project, Request request, String action, String selection, int code) {
+    boolean consume(UUID project, Request request, String action, String selection, int code) {
         return db.update("""
                 DELETE FROM project_previews WHERE project_id=? AND channel=? AND action=? AND code=?
                     AND selection=? AND expires_at>clock_timestamp()
                 """, project, request.channel(), action, code, selection) == 1;
+    }
+
+    private record Stopped(UUID task,UUID conversation,String commit) {}
+
+    String refocus(Request request,int number,String path,Integer code) {
+        if (!window.developmentEnabled()) return "Автономная разработка отключена · /project.";
+        if (!DevelopmentPatch.writable(path)) return "Нужен точный путь из раздела «Только чтение» · /changes "+number;
+        return tx.execute(status -> {
+            var project=lock(request);
+            if (project.paused()) return "Проект на паузе · /resume.";
+            if (!project.synced()) return "Дождитесь успешной синхронизации · /project.";
+            var rows=db.query("""
+                    SELECT q.task_id,t.conversation_id,s.commit_sha
+                    FROM project_pipeline q JOIN github_projects p ON p.id=q.project_id
+                    JOIN project_development_steps s ON s.task_id=q.task_id
+                    JOIN tasks t ON t.id=q.task_id
+                    JOIN project_task_links l ON l.task_id=q.task_id
+                    JOIN project_context_requests prior ON prior.task_id=l.dev_context_source
+                    WHERE q.project_id=? AND q.number=? AND p.last_success_at>=?
+                      AND q.stage='DEVELOPMENT_BLOCKED' AND q.status='SUCCEEDED' AND q.dev_outcome='BLOCKED'
+                      AND q.decision='APPROVED' AND q.issue_state='open' AND cardinality(q.blockers)=0
+                      AND s.files='[]'::jsonb AND s.commit_sha=q.dev_commit
+                      AND jsonb_exists(s.context_info->'pressure'->'slices',?)
+                      AND jsonb_exists(prior.paths,?) AND prior.round_no=(s.context_info->>'round')::int
+                      AND NOT EXISTS (SELECT 1 FROM project_context_requests WHERE task_id=q.task_id)
+                      AND NOT EXISTS (SELECT 1 FROM project_task_links WHERE dev_retry_of=q.task_id)
+                      AND (SELECT count(*)=1 AND bool_and(state='SETTLED' AND workload='BACKGROUND'
+                           AND operation='CHAT' AND routing_reason IN ('DEVELOPMENT','DEVELOPMENT_BELOW_10_PERCENT'))
+                           FROM llm_budget_calls WHERE task_id=q.task_id)
+                    """,(rs,i) -> new Stopped(rs.getObject(1,UUID.class),rs.getObject(2,UUID.class),rs.getString(3)),
+                    project.id(),number,window.freshSince(Instant.now()),path,path);
+            if (rows.size()!=1) return "Нет остановки с таким фрагментом для продолжения · /changes "+number;
+            var step=rows.getFirst();
+            ProjectDeveloper.Preview preview;
+            try {
+                preview=developer.preview(step.task(),request.owner(),step.conversation(),step.commit(),path);
+            } catch (DevelopmentContext.Overflow ex) {
+                return "Обязательные данные не помещаются. Повтор не запущен.";
+            } catch (ContractException ex) {
+                return "Не удалось подтвердить снимок проекта. Проверьте /project и /changes "+number;
+            }
+            var report=preview.report();
+            if (!report.visible().contains(path)) return "Файл не помещается целиком. Повтор не запущен.";
+            String signature=number+":"+step.task()+":"+step.commit()+":"+path;
+            if (code==null) {
+                int challenge=preview(project.id(),request,"REFOCUS",signature);
+                return "Задача №"+number+" · "+step.commit().substring(0,12)+" · целиком "+path
+                        +"\nКонтекст · "+report.bytes()+" байт · ≈"+report.tokens()+" токенов"
+                        +"\nЦеликом · "+String.join(", ",report.visible())
+                        +"\nФрагментов · "+report.pressure().slices().size()+" · дополнение "+report.round()+"/2"
+                        +"\nПродолжение потратит фоновую квоту. Подтвердите здесь в течение 10 минут"
+                        +"\n/refocus "+number+" "+path+" "+challenge;
+            }
+            if (!consume(project.id(),request,"REFOCUS",signature,code))
+                return "Код недействителен или снимок изменился. Повторите /refocus "+number+" "+path;
+            if (!recordAction(project.id(),request,"REFOCUS",signature)) return "Это сообщение уже обработано.";
+            var next=preview.request();
+            db.update("""
+                    INSERT INTO project_context_requests(task_id,round_no,paths,origin,reading)
+                    VALUES (?,?,?::jsonb,'OWNER',?::jsonb)
+                    """,step.task(),next.round(),json.valueToTree(next.paths()).toString(),json.valueToTree(next.reading()).toString());
+            return "Для правки выбран "+path+". Планировщик продолжит ту же часть в пределах бюджета · /progress "+number;
+        });
     }
 
     private record Verdict(UUID review, int revision, int version, String stage, String author, String base) {}

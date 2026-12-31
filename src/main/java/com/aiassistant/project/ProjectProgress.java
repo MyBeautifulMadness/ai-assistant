@@ -130,6 +130,11 @@ class ProjectProgress {
                        s.context_info->>'bytes' AS prompt_bytes,s.context_info->>'tokens' AS prompt_tokens,
                        jsonb_array_length(s.context_info->'visible') AS visible,s.context_info->>'available' AS available,
                        s.context_info->>'round' AS context_round,
+                       s.context_info->>'focus' AS focus_file,
+                       (SELECT string_agg(path,', ' ORDER BY path)
+                        FROM jsonb_array_elements_text(s.context_info->'visible') AS names(path)
+                        WHERE jsonb_exists(s.context_info->'requested',path)
+                           OR path=s.context_info->>'focus') AS complete_files,
                        diagnosis.info->>'strategy' AS strategy,diagnosis.info->>'excessBytes' AS excess_bytes,
                        diagnosis.info->>'excessTokens' AS excess_tokens,
                        diagnosis.info->>'originalBytes' AS original_bytes,
@@ -169,6 +174,9 @@ class ProjectProgress {
                 out.append("\nКонтекст · файлов ").append(rs.getInt("visible")).append("/").append(rs.getInt("available"))
                         .append(" · ≈").append(rs.getInt("prompt_tokens")).append(" токенов · ").append(rs.getInt("prompt_bytes")).append(" байт");
                 if (rs.getInt("context_round")>0) out.append(" · дополнение ").append(rs.getInt("context_round")).append("/2");
+                if (i==0 && rs.getString("focus_file")!=null) out.append("\nПриоритет · ").append(clean(rs.getString("focus_file"),166));
+                if (i==0 && rs.getString("complete_files")!=null)
+                    out.append("\nЦеликом для правки · ").append(clean(rs.getString("complete_files"),650));
                 if (rs.getString("source_sizes")!=null && i==0) out.append("\nРазмеры файлов в байтах · ")
                         .append(clean(rs.getString("source_sizes"),650));
                 if (rs.getInt("excess_bytes")>0 || rs.getInt("excess_tokens")>0) {
@@ -181,6 +189,9 @@ class ProjectProgress {
                             });
                 }
                 if (rs.getString("slices")!=null) out.append("\nТолько чтение · ").append(clean(rs.getString("slices"),500));
+                if (i==0 && rs.getString("slices")!=null && rs.getInt("round_no")==0 && rs.getInt("context_round")>0
+                        && "BLOCKED".equals(rs.getString("outcome")) && "[]".equals(rs.getString("files")))
+                    out.append("\nВернуть файл целиком · /refocus ").append(number).append(" путь");
             }
             if (rs.getInt("round_no")>0) return out.append("\nЗапрос файлов ").append(rs.getInt("round_no")).append("/2")
                     .append(" · ").append("OWNER".equals(rs.getString("origin")) ? "владелец" : "модель")

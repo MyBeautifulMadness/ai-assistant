@@ -73,10 +73,11 @@ public class ProjectAnalysis {
     private final TaskService tasks;
     private final ProjectDeveloper developer;
     private final ProjectCodeReviewer reviewer;
+    private final BacklogDiscovery discovery;
 
     ProjectAnalysis(JdbcTemplate db, ProjectAdmission admission, ProjectWindow window, LlmClient llm,
             ProjectSources sources, ObjectMapper json, TaskService tasks, ProjectDeveloper developer, ProjectCodeReviewer reviewer,
-            @Value("${assistant.llm.chat-model}") String model,
+            BacklogDiscovery discovery, @Value("${assistant.llm.chat-model}") String model,
             @Value("${assistant.llm.window-tokens}") int tokens,
             @Value("${assistant.project.analysis-output-tokens:3072}") int output) {
         this.db = db;
@@ -88,29 +89,37 @@ public class ProjectAnalysis {
         this.tasks = tasks;
         this.developer = developer;
         this.reviewer = reviewer;
+        this.discovery = discovery;
         this.model = model;
         this.output = output;
         this.inputLimit = tokens - output;
     }
 
     public record Outcome(AgentResult result, JsonNode sources, AnalysisDocument document, PlanReview review,
-                          ProjectDeveloper.Result development, ProjectCodeReviewer.Result codeReview) {}
+                          ProjectDeveloper.Result development, ProjectCodeReviewer.Result codeReview,
+                          BacklogDiscovery.Result scan) {}
 
     public Optional<Outcome> runIfLinked(ExecutionContext context) {
         boolean manual = context.workload() == ExecutionContext.Workload.OWNER;
         UUID task = context.getTaskId();
         String linked = db.queryForObject("""
                 SELECT coalesce((SELECT stage FROM project_task_links WHERE task_id=?),
+                    (SELECT 'BACKLOG' FROM project_idea_runs WHERE task_id=?),
                     (SELECT 'UNLINKED' FROM conversations WHERE id=? AND project_id IS NOT NULL))
-                """, String.class, task, context.getConversationId());
+                """, String.class, task, task, context.getConversationId());
         if (linked == null) return Optional.empty();
+        if ("BACKLOG".equals(linked)) {
+            var scan = discovery.run(context);
+            return Optional.of(new Outcome(new AgentResult("Проверка бэклога завершена · /ideas",1),
+                    null,null,null,null,null,scan));
+        }
         if ("REVIEW".equals(linked)) {
             var report = reviewer.run(context);
-            return Optional.of(new Outcome(report.answer(), null, null, null, null, report));
+            return Optional.of(new Outcome(report.answer(), null, null, null, null, report, null));
         }
         if ("DEVELOPMENT".equals(linked)) {
             var change = developer.run(context);
-            return Optional.of(new Outcome(change.answer(), null, null, null, change, null));
+            return Optional.of(new Outcome(change.answer(), null, null, null, change, null, null));
         }
         var rows = db.query("""
                 SELECT q.number,q.revision,q.analysis_round,p.github_id,b.content::text,
@@ -188,11 +197,11 @@ public class ProjectAnalysis {
         }
         if (input.has("plan") && !input.has("feedback")) {
             var review = PlanReview.parse(json, message.getContent(), input.at("/issue/criteria"));
-            return Optional.of(new Outcome(new AgentResult(review.summary(), 1), null, null, review, null, null));
+            return Optional.of(new Outcome(new AgentResult(review.summary(), 1), null, null, review, null, null, null));
         }
         var doc = input.has("feedback") ? PlanRevision.apply(json, message.getContent(), input)
                 : AnalysisDocument.parse(json, message.getContent(), input);
-        return Optional.of(new Outcome(new AgentResult(doc.summary(), 1), input.path("sources"), doc, null, null, null));
+        return Optional.of(new Outcome(new AgentResult(doc.summary(), 1), input.path("sources"), doc, null, null, null, null));
     }
 
     static List<Message> messages(JsonNode input) {
@@ -225,6 +234,11 @@ public class ProjectAnalysis {
     // One transaction publishes the checkpoint, artifact and questions. A stale revision remains historical.
     @Transactional
     public void finish(UUID task, Outcome outcome) {
+        if (outcome.scan()!=null) {
+            discovery.finish(task,outcome.scan());
+            tasks.succeed(task,outcome.result());
+            return;
+        }
         // Use the settled gateway route, never the model's self-description or the preflight preview.
         String route = db.queryForObject("""
                 SELECT model FROM llm_budget_calls WHERE task_id=? AND state='SETTLED' AND operation='CHAT'

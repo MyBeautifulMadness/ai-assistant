@@ -33,6 +33,8 @@ class ProjectScheduler {
     private final ProjectAdmission admission;
     private final ProjectDeveloper developer;
     private final boolean worker;
+    private final ProjectIdeas ideas;
+    private final java.time.ZoneId zone;
     private final String retryTask;
     private final String retryUnknownTask;
     private final java.util.concurrent.ScheduledExecutorService timer = Executors.newSingleThreadScheduledExecutor(
@@ -40,6 +42,7 @@ class ProjectScheduler {
 
     ProjectScheduler(JdbcTemplate db, PlatformTransactionManager transactions, ProjectWindow window,
             OwnerIdentity owner, TaskService tasks, ProjectAdmission admission, ProjectDeveloper developer,
+            ProjectIdeas ideas, @Value("${assistant.budget.zone}") String zone,
             @Value("${assistant.task.worker.enabled:false}") boolean worker,
             @Value("${assistant.project.development-retry-task:}") String retryTask,
             @Value("${assistant.project.development-retry-unknown-task:}") String retryUnknownTask) {
@@ -51,6 +54,8 @@ class ProjectScheduler {
         this.admission = admission;
         this.developer = developer;
         this.worker = worker;
+        this.ideas=ideas;
+        this.zone=java.time.ZoneId.of(zone);
         this.retryTask = retryTask.strip();
         this.retryUnknownTask = retryUnknownTask.strip();
     }
@@ -98,7 +103,8 @@ class ProjectScheduler {
                 || status.lastSuccessAt().isBefore(window.freshSince(Instant.now()).toInstant())) {
             return "Жду свежего снимка GitHub · /sync.";
         }
-        if (status.approved() == 0) return "Жду одобрения открытых задач владельцем.";
+        if (status.approved() == 0) return "Жду одобрения открытых задач владельцем."
+                + (window.ideasEnabled() ? " Пополнение бэклога · /ideas" : "");
         var proposed = next();
         if (proposed == null) {
             if (window.developmentEnabled()) {
@@ -202,6 +208,7 @@ class ProjectScheduler {
         if (!worker || !window.enabled()) return;
         retireObsolete();
         enqueue(false);
+        if (window.ideasEnabled()) ideas.publishOne();
     }
 
     private void enqueue(boolean skipAstra) {
@@ -215,8 +222,10 @@ class ProjectScheduler {
                         db.queryForObject("SELECT id FROM github_projects WHERE id=? FOR UPDATE",UUID.class,pending.project());
                         if (window.waitReason(Instant.now())==null) developer.saveCoverage(pending,verification);
                     });
+                    return;
                 }
             }
+            if (!skipAstra && window.ideasEnabled()) discover();
             return;
         }
         if (proposed.unchecked()!=null) {
@@ -234,12 +243,7 @@ class ProjectScheduler {
             db.queryForObject("SELECT id FROM github_projects WHERE id=? FOR UPDATE", UUID.class, proposed.project());
             if (!proposed.equals(next(skipAstra)) || window.waitReason(Instant.now()) != null) return false;
             UUID id = window.owner();
-            db.update("""
-                    INSERT INTO conversations(id,owner_id,workspace_id,title,project_id)
-                    VALUES (gen_random_uuid(),?,?, 'Проект',?) ON CONFLICT (project_id) DO NOTHING
-                    """, id, owner.workspaceFor(id).orElseThrow(), proposed.project());
-            var chat = db.queryForObject("SELECT id FROM conversations WHERE project_id=? AND owner_id=?",
-                    UUID.class, proposed.project(), id);
+            var chat=conversation(proposed.project(),id);
             String key = "project:" + proposed.project() + ":" + proposed.number() + ":" + proposed.revision()
                     + ":" + proposed.stage() + ":" + proposed.version() + ":" + proposed.round()
                     + (proposed.rework() == 0 ? "" : ":fix:" + proposed.rework());
@@ -271,6 +275,47 @@ class ProjectScheduler {
             LOG.info("Project step queued issue={} revision={} stage={} plannedModel={}",
                     proposed.number(), proposed.revision(), proposed.stage(), decision.detail());
         }
+    }
+
+    private UUID conversation(UUID project, UUID id) {
+        db.update("""
+                INSERT INTO conversations(id,owner_id,workspace_id,title,project_id)
+                VALUES (gen_random_uuid(),?,?, 'Проект',?) ON CONFLICT (project_id) DO NOTHING
+                """,id,owner.workspaceFor(id).orElseThrow(),project);
+        return db.queryForObject("SELECT id FROM conversations WHERE project_id=? AND owner_id=?",
+                UUID.class,project,id);
+    }
+
+    private UUID idleProject(java.time.LocalDate day) {
+        return db.query("""
+                SELECT p.id FROM github_projects p WHERE p.owner_id=? AND lower(p.repository)=lower(?)
+                    AND NOT p.paused AND p.sync_token IS NULL AND p.last_error IS NULL AND p.last_success_at>=?
+                    AND NOT EXISTS (SELECT 1 FROM project_idea_runs r JOIN tasks t ON t.id=r.task_id
+                        WHERE r.project_id=p.id AND (r.scan_day>=? OR t.status IN ('QUEUED','RUNNING')
+                            OR t.started_at>=?))
+                    AND NOT EXISTS (SELECT 1 FROM project_ideas i WHERE i.project_id=p.id
+                        AND i.state IN ('PENDING','READY','POSTING','SENT','DENIED'))
+                    AND NOT EXISTS (SELECT 1 FROM tasks WHERE status IN ('QUEUED','RUNNING'))
+                """,(r,n)->r.getObject(1,UUID.class),window.owner(),window.repository(),
+                window.freshSince(Instant.now()),day,java.sql.Timestamp.from(day.atStartOfDay(zone).toInstant()))
+                .stream().findFirst().orElse(null);
+    }
+
+    private void discover() {
+        var day=java.time.LocalDate.now(zone);
+        var project=idleProject(day);
+        if (project==null || !admission.check(Purpose.BACKLOG).ready()) return;
+        tx.executeWithoutResult(status->{
+            db.queryForObject("SELECT id FROM github_projects WHERE id=? FOR UPDATE",UUID.class,project);
+            if (!project.equals(idleProject(day)) || next()!=null || window.waitReason(Instant.now())!=null) return;
+            var id=window.owner();
+            var chat=conversation(project,id);
+            var job=tasks.submitBackground(id,chat,"Проверь пробелы в бэклоге",
+                    "project:backlog:"+project+":"+day,window.stepLimit());
+            db.update("INSERT INTO project_idea_runs(task_id,project_id,scan_day) VALUES (?,?,?)",
+                    job.getId(),project,day);
+            db.update("UPDATE tasks SET background_purpose='BACKLOG' WHERE id=?",job.getId());
+        });
     }
 
     private void retireObsolete() {

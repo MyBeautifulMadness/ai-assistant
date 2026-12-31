@@ -158,6 +158,7 @@ public record CostReport(LocalDate day, String zone, CbrRateService.Rate rate, B
             case "PLAN_REVISION_ASTRA", "PLAN_REVISION_SOL" -> "Доработка плана";
             case "PLAN_REVIEW_ASTRA", "PLAN_REVIEW_SOL" -> "Ревью аналитики";
             case "ANALYSIS" -> "Анализ";
+            case "BACKLOG" -> "Пополнение бэклога";
             case "DEVELOPMENT" -> "Разработка";
             case "EXTRACTION" -> "Извлечение фактов";
             case "GENERAL" -> "Общие вопросы";

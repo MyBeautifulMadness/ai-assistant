@@ -41,6 +41,18 @@ class DeliveryGitHub {
         return request(repo,path,"GET",null);
     }
 
+    static final class IssueDenied extends RuntimeException {}
+
+    JsonNode createIssue(String repo, BacklogIdea draft) {
+        return request(repo,"/issues","POST",json.createObjectNode()
+                .put("title",draft.title()).put("body",draft.body()));
+    }
+
+    void addBlocker(String repo, int number, long blockerId) {
+        request(repo,"/issues/"+number+"/dependencies/blocked_by","POST",
+                json.createObjectNode().put("issue_id",blockerId));
+    }
+
     JsonNode create(String repo,DevelopmentGit.Target target,int criteria) {
         String body=marker(target)+"\n\nCloses #"+target.number()+"\n\n"
                 +"Проверена локальная версия `"+target.parent()+"` от `"+target.base()+"`.\n\n"
@@ -80,6 +92,8 @@ class DeliveryGitHub {
         if(data!=null) builder.header("Content-Type","application/json")
                 .method(method,HttpRequest.BodyPublishers.ofString(data.toString()));
         var response=send(builder);
+        if (path.equals("/issues") && method.equals("POST")
+                && Set.of(401,403,404,410,422).contains(response.status)) throw new IssueDenied();
         if(response.status==401 || response.status==403) throw new Hold("GitHub отказал в доступе. Проверьте PROJECT_DELIVERY_TOKEN и лимиты.");
         if(response.status==409 || response.status==405) throw new Hold("GitHub заблокировал операцию. Проверьте SHA и правила ветки.");
         if(response.status==422 && !method.equals("POST")) throw new Hold("GitHub отклонил слияние.");

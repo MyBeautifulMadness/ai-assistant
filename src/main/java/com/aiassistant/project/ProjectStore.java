@@ -108,7 +108,45 @@ class ProjectStore {
                 if (old.present()) db.update("UPDATE project_issues SET present=false WHERE project_id=? AND number=?",
                         project, number);
             });
+            confirmIdeas(project);
         });
+    }
+
+    // Only the confirmed POST receipt can transfer consent. Never trust a marker, label or Issue text alone.
+    private void confirmIdeas(UUID project) {
+        db.update("""
+                WITH matches AS (
+                    SELECT i.id,b.number,b.revision,i.state,b.decision FROM project_ideas i
+                    JOIN github_projects p ON p.id=i.project_id
+                    JOIN project_backlog b ON b.project_id=i.project_id AND b.github_id=i.github_id
+                       AND b.number=i.issue_number
+                    WHERE p.id=? AND NOT p.paused AND i.state IN ('SENT','HOLD') AND p.last_attempt_at>=i.sent_at
+                      AND b.content->>'state'='open'
+                      AND b.content->>'title'=i.draft->>'title'
+                      AND b.content->>'body'=i.issue_body AND b.content->'blockedBy'=i.draft->'blockedBy'
+                      AND b.content->'labels'='[]'::jsonb AND NOT jsonb_exists(b.content,'milestone')
+                      AND NOT EXISTS (SELECT 1 FROM project_dependencies d JOIN project_backlog dep
+                          ON dep.project_id=d.project_id AND dep.number=d.blocked_by
+                          WHERE d.project_id=p.id AND d.number=b.number AND dep.decision='REJECTED')
+                ), approved AS (
+                    UPDATE project_issue_versions v SET decision='APPROVED',decision_version=decision_version+1
+                    FROM matches c WHERE v.project_id=? AND v.number=c.number AND v.revision=c.revision
+                      AND c.state='SENT' AND c.decision='PROPOSED' AND v.decision_version=0 RETURNING c.id
+                ), linked AS (
+                    SELECT id FROM approved
+                    UNION ALL
+                    -- A held receipt can only reflect a separate approval of the exact current Issue.
+                    SELECT id FROM matches WHERE decision='APPROVED'
+                )
+                UPDATE project_ideas i SET state=CASE WHEN i.id IN (SELECT id FROM linked) THEN 'LINKED' ELSE 'HOLD' END
+                FROM github_projects p WHERE i.project_id=p.id AND p.id=? AND NOT p.paused
+                  AND (i.id IN (SELECT id FROM linked) OR (i.state='SENT' AND p.last_attempt_at>=i.sent_at
+                    -- A list fetched just after POST can still omit a new Issue. Never retry a write.
+                    -- A known but different (or removed) Issue goes straight to manual review.
+                    AND (p.last_attempt_at>=i.sent_at+interval '2 minutes' OR EXISTS (
+                        SELECT 1 FROM project_issues b WHERE b.project_id=p.id
+                            AND (b.number=i.issue_number OR b.github_id=i.github_id)))))
+                """,project,project,project);
     }
 
     ProjectService.Status status(UUID owner, String repo) {

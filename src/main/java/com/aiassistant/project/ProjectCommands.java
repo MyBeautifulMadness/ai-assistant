@@ -33,8 +33,12 @@ public class ProjectCommands {
             /pr 4 — публикация, CI, покрытие и решение по слиянию
             /codereview 4 [страница] — результаты ревью кода Astra
             /changes 4 — локальные коммиты и проверки разработчика
+            /refocus 4 путь — вернуть файл целиком после остановки, с подтверждением
             /estimate 4 — прогноз затрат на разработку
             /backlog [страница] — задачи GitHub
+            /ideas [страница] и /idea 1 — предложения агента
+            /accept 1 — создать Issue и одобрить с подтверждением
+            /decline 1 — отклонить предложение с подтверждением
             /issue 4 — карточка и критерии
             /approve 4 или /approve 1-5 — одобрить с подтверждением
             /reject 4 — отклонить с подтверждением
@@ -42,7 +46,8 @@ public class ProjectCommands {
             /pause и /resume — приостановить или разрешить новые шаги проекта""";
     private static final Set<String> COMMANDS = Set.of("/project", "/backlog", "/issue", "/approve",
             "/reject", "/sync", "/pause", "/resume", "/progress", "/analysis", "/diagram", "/review", "/rereview",
-            "/estimate", "/revise", "/questions", "/answer", "/changes", "/codereview", "/pr", "/devlog");
+            "/estimate", "/revise", "/questions", "/answer", "/changes", "/refocus", "/codereview", "/pr", "/devlog",
+            "/ideas", "/idea", "/accept", "/decline");
     private static final Pattern RANGE = Pattern.compile("([1-9][0-9]{0,9})(?:-([1-9][0-9]{0,9}))?(?:\\s+([0-9]{6}))?");
     private static final int PAGE_SIZE = 12;
     private static final int MAX_BATCH = 20;
@@ -52,10 +57,12 @@ public class ProjectCommands {
     private final ProjectQuestions questions;
     private final ProjectDevlog devlog;
     private final ProjectDelivery delivery;
+    private final ProjectIdeas ideas;
     private final DateTimeFormatter time;
 
     ProjectCommands(ProjectService project, ProjectControls controls, ProjectProgress progress, ProjectQuestions questions,
-            ProjectDevlog devlog, ProjectDelivery delivery, @Value("${assistant.budget.zone}") String zone) {
+            ProjectDevlog devlog, ProjectDelivery delivery, ProjectIdeas ideas, @Value("${assistant.budget.zone}") String zone) {
+        this.ideas=ideas;
         this.devlog=devlog;
         this.delivery=delivery;
         this.progress = progress;
@@ -76,7 +83,7 @@ public class ProjectCommands {
     }
 
     private String execute(UUID owner, String input, Long update) {
-        if (input == null || input.length() > (input.startsWith("/answer ") ? 850 : 128)) {
+        if (input == null || input.length() > (input.startsWith("/answer ") ? 850 : input.startsWith("/refocus ") ? 200 : 128)) {
             return "Проверьте длину команды проекта. Список — /help.";
         }
         String[] parts = input.strip().split("\\s+", 2);
@@ -87,11 +94,18 @@ public class ProjectCommands {
             var request = new ProjectControls.Request(owner, project.check(owner), update);
             return switch (cmd) {
                 case "/backlog" -> backlog(owner, arg);
+                case "/ideas", "/idea", "/accept", "/decline" -> ideas.command(request,cmd,arg);
                 case "/pr" -> delivery.show(owner,request.repository(),positive(arg));
                 case "/devlog" -> devlog.show(owner,request.repository(),arg);
                 case "/progress" -> progress.show(owner, arg.isBlank() ? null : positive(arg), time);
                 case "/questions" -> questions.list(request, arg.isBlank() ? null : positive(arg));
                 case "/changes" -> progress.changes(owner, positive(arg));
+                case "/refocus" -> {
+                    var args=arg.split("\\s+");
+                    if (args.length<2 || args.length>3 || (args.length==3 && !args[2].matches("[1-9][0-9]{5}")))
+                        yield "Формат команды · /refocus номер_задачи путь [код].";
+                    yield controls.refocus(request,positive(args[0]),args[1],args.length==3 ? positive(args[2]) : null);
+                }
                 case "/answer" -> questions.answer(request, arg);
                 case "/analysis", "/diagram", "/review", "/codereview", "/estimate" -> artifact(owner, cmd, arg);
                 case "/revise" -> revise(request, arg);
@@ -179,7 +193,7 @@ public class ProjectCommands {
                 + "\nПоследнее обновление · " + sync
                 + (s.syncing() ? "\nИдёт синхронизация…" : "")
                 + (s.lastError() == null ? "" : "\nОшибка обновления · " + s.lastError() + ". Данные могли устареть.")
-                + "\n/backlog — задачи · /progress — планировщик · /sync — обновить";
+                + "\n/backlog — задачи · /ideas — предложения · /progress — планировщик · /sync — обновить";
     }
 
     private String backlog(UUID owner, String arg) {
@@ -257,7 +271,7 @@ public class ProjectCommands {
                 + "\n" + cmd + " " + range + " " + result.code();
     }
 
-    private static int positive(String text) {
+    static int positive(String text) {
         if (!text.matches("[1-9][0-9]{0,9}")) throw new NumberFormatException();
         return Integer.parseInt(text);
     }

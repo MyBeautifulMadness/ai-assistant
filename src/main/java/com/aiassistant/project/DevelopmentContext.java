@@ -22,9 +22,15 @@ final class DevelopmentContext {
     private final int preferredLimit;
     private final int requiredLimit;
 
-    record Reading(Map<String,Integer> offsets, String notes) {
-        static final Reading NONE = new Reading(Map.of(),"");
+    record Reading(Map<String,Integer> offsets, String notes, String edit) {
+        static final Reading NONE = new Reading(Map.of(),"",null);
         Reading { offsets=Map.copyOf(offsets); }
+
+        Reading focus(String path) {
+            var remaining=new TreeMap<>(offsets);
+            remaining.remove(path);
+            return new Reading(remaining,notes,path);
+        }
     }
 
     record Request(int round, List<String> paths, Reading reading) {
@@ -36,10 +42,10 @@ final class DevelopmentContext {
     record Slice(int start, int end, int total) {}
     record Pressure(String strategy, Map<String,Integer> fileBytes, int originalBytes, int originalTokens,
                     int excessBytes, int excessTokens, Map<String,Slice> slices) {}
-    record Report(int bytes, int tokens, int available, List<String> visible, int round, List<String> requested,
+    record Report(int bytes, int tokens, int available, List<String> visible, int round, List<String> requested, String focus,
                   Pressure pressure, Pressure refused) {
         Report refused(Pressure attempted) {
-            return new Report(bytes,tokens,available,visible,round,requested,pressure,attempted);
+            return new Report(bytes,tokens,available,visible,round,requested,focus,pressure,attempted);
         }
     }
     record Prompt(List<Message> messages, Report report) {}
@@ -61,29 +67,36 @@ final class DevelopmentContext {
         this.requiredLimit=window-Math.min(ProjectDeveloper.OUTPUT/2,window/2);
     }
 
-    /** A request cannot be combined with a commit, an owner decision, or an arbitrary filesystem read. */
+    record Selection(List<String> paths,String edit) {}
+
     static List<String> requested(JsonNode reply, Map<String,String> tree) {
-        return requested(reply,tree,false);
+        return selection(reply,tree,false).paths();
     }
 
-    static List<String> requested(JsonNode reply, Map<String,String> tree,boolean reading) {
-        if (!reply.has("requestedFiles")) return List.of(); // v1
+    /** A request cannot be combined with a commit, an owner decision, or an arbitrary filesystem read. */
+    static Selection selection(JsonNode reply, Map<String,String> tree,boolean reading) {
+        if (!reply.has("requestedFiles")) return new Selection(List.of(),null); // v1
         var paths=reply.path("requestedFiles");
         if (!paths.isArray() || paths.size()>4)
             throw DevelopmentPatch.unsafe("CONTEXT · ожидается массив не более чем из четырёх путей.");
-        if (paths.isEmpty()) return List.of();
+        if (paths.isEmpty()) return new Selection(List.of(),null);
         var note=reply.path("summary").asText();
         if (reply.size()!=4 || !reply.path("summary").isTextual()
                 || !note.isEmpty() && (!reading || note.length()>600 || !DevelopmentPatch.safe(note) || note.matches("(?s).*\\p{C}.*"))
                 || !reply.path("files").isArray() || !reply.path("files").isEmpty() || !reply.path("blocked").isNull())
             throw DevelopmentPatch.unsafe("CONTEXT · запрос файлов нельзя совмещать с изменениями или остановкой.");
         Set<String> names=new LinkedHashSet<>();
+        String edit=null;
         for (var item:paths) {
-            if (!item.isTextual() || !DevelopmentPatch.writable(item.asText()) || !tree.containsKey(item.asText())
-                    || !names.add(item.asText()))
+            String path=item.asText();
+            if (path.startsWith("edit:")) {
+                if (edit!=null) throw DevelopmentPatch.unsafe("CONTEXT · выберите один файл для правки.");
+                edit=path=path.substring(5);
+            }
+            if (!item.isTextual() || !DevelopmentPatch.writable(path) || !tree.containsKey(path) || !names.add(path))
                 throw DevelopmentPatch.unsafe("CONTEXT · нужен уникальный точный путь из доступного дерева Git.");
         }
-        return List.copyOf(names);
+        return new Selection(List.copyOf(names),edit);
     }
 
     static Request extend(Request current, List<String> extra, List<String> visible) {
@@ -93,11 +106,14 @@ final class DevelopmentContext {
         return new Request(current.round()+1,List.copyOf(names));
     }
 
-    static Request advance(Request current,List<String> extra,Report report,String notes) {
+    static Request advance(Request current,Selection selection,Report report,String notes) {
+        var extra=selection.paths();
         if (current.round()>=MAX_ROUNDS || extra.isEmpty()) return null;
         var offsets=new TreeMap<>(current.reading().offsets());
-        boolean advanced=false;
+        String edit=selection.edit()!=null ? selection.edit() : current.reading().edit();
+        boolean advanced=edit!=null && !edit.equals(current.reading().edit()) && report.pressure().slices().containsKey(edit);
         for (String path:extra) {
+            if (path.equals(edit)) continue;
             Slice s=report.pressure().slices().get(path);
             if (s!=null && s.end()<s.total()) {
                 offsets.put(path,s.end());
@@ -106,7 +122,8 @@ final class DevelopmentContext {
         }
         var next=extend(current,extra,report.visible());
         if (next==null && !advanced) return null;
-        return new Request(current.round()+1,next==null ? current.paths() : next.paths(),new Reading(offsets,notes));
+        if (edit!=null) offsets.remove(edit);
+        return new Request(current.round()+1,next==null ? current.paths() : next.paths(),new Reading(offsets,notes,edit));
     }
 
     static Pressure denied(boolean exhausted,List<String> paths,Map<String,String> tree) {
@@ -166,10 +183,34 @@ final class DevelopmentContext {
             if (!tree.containsKey(file) || !DevelopmentPatch.writable(file)) throw DevelopmentGit.conflict();
             files.put(file,tree.get(file));
         }
-        var pressure=fitRequired(input,files,tree,request);
-
         var scores=rank(tree,scope,focus,recent);
-        var order=paths.stream().filter(p -> !files.has(p) && !pressure.slices().containsKey(p))
+        String target=request.reading().edit();
+        if (target!=null && !request.paths().contains(target)) throw DevelopmentGit.conflict();
+        if (target==null && !request.paths().isEmpty()) {
+            // An additional request should not displace the file named in the current repair.
+            String diagnostics=input.path("diagnostics").asText();
+            String task=input.path("step").asText();
+            target=paths.stream().filter(p -> (diagnostics.contains(p) || task.contains(p)) && DevelopmentPatch.writable(p)
+                            && !request.reading().offsets().containsKey(p))
+                    .max(Comparator.comparing((String p) -> diagnostics.contains(p)).thenComparingInt(scores::get))
+                    .orElse(null);
+        }
+        boolean inferred=target!=null && !request.paths().contains(target);
+        if (inferred) files.put(target,tree.get(target));
+        if (request.reading().edit()!=null) input.put("editFile",target);
+        Pressure pressure;
+        try {
+            pressure=fitRequired(input,files,tree,request,scores,target);
+        } catch (Overflow e) {
+            if (!inferred) throw e;
+            // A hint cannot prevent reading the files explicitly requested by the developer.
+            files.removeAll();
+            input.remove("readOnly");
+            request.paths().forEach(p -> files.put(p,tree.get(p)));
+            pressure=fitRequired(input,files,tree,request,scores,null);
+        }
+        var partial=pressure.slices();
+        var order=paths.stream().filter(p -> !files.has(p) && !partial.containsKey(p))
                 .sorted(Comparator.comparingInt((String p) -> scores.get(p)).reversed().thenComparing(p -> p)).toList();
         // Keep the method for this step before inferred dependencies can crowd it out.
         activeSkills.forEach(Runnable::run);
@@ -183,10 +224,11 @@ final class DevelopmentContext {
         var messages=messages(input);
         var visible=files.properties().stream().map(Map.Entry::getKey).toList();
         return new Prompt(messages,new Report(bytes(messages),tokens(messages),tree.size(),visible,request.round(),
-                request.paths(),pressure,null));
+                request.paths(),target,pressure,null));
     }
 
-    private Pressure fitRequired(ObjectNode input,ObjectNode files,Map<String,String> tree,Request request) {
+    private Pressure fitRequired(ObjectNode input,ObjectNode files,Map<String,String> tree,Request request,
+                                 Map<String,Integer> scores,String target) {
         var sizes=sizes(request.paths(),tree);
         var original=messages(input);
         int size=bytes(original), estimate=tokens(original);
@@ -204,41 +246,54 @@ final class DevelopmentContext {
         }
         if (fits(input,requiredLimit)) return new Pressure("COMPACT",sizes,size,estimate,overBytes,overTokens,Map.of());
 
-        // Use the same code-point allowance for each path. Small files stay editable in files,
-        // larger ones move to separate read-only slices. Never split a surrogate pair.
+        // Reserve a complete edit target first. Keep a usable preview of every other source,
+        // then promote related files and divide the remaining space among the partial reads.
         var lengths=new LinkedHashMap<String,Integer>();
         for (String path:request.paths()) {
             String text=tree.get(path);
             int total=text.codePointCount(0,text.length());
             int start=request.reading().offsets().getOrDefault(path,0);
-            if (start<0 || start>=total) throw DevelopmentGit.conflict();
+            if (start<0 || start>0 && start>=total) throw DevelopmentGit.conflict();
             lengths.put(path,total);
         }
-        int low=128,high=lengths.values().stream().mapToInt(Integer::intValue).max().orElse(0);
+        var whole=new HashSet<String>();
+        var priority=request.paths().stream().filter(p -> !request.reading().offsets().containsKey(p))
+                .sorted(Comparator.comparing((String p) -> !p.equals(target))
+                        .thenComparing(p -> target==null || !parent(p).equals(parent(target)))
+                        .thenComparing(Comparator.comparingInt((String p) -> scores.get(p)).reversed())).toList();
+        for (String path:priority) {
+            if (lengths.get(path)<=128) continue;
+            whole.add(path);
+            slice(input,files,tree,request,lengths,whole,path.equals(target) ? 128 : 1024);
+            if (!fits(input,requiredLimit)) whole.remove(path);
+        }
+        int low=128,high=Math.max(128,lengths.values().stream().mapToInt(Integer::intValue).max().orElse(0));
         int best=0;
         while (low<=high) {
             int mid=(low+high)>>>1;
-            slice(input,files,tree,request,lengths,mid);
+            slice(input,files,tree,request,lengths,whole,mid);
             if (fits(input,requiredLimit)) {
                 best=mid;
                 low=mid+1;
             } else high=mid-1;
         }
         if (best==0) throw new Overflow(new Pressure("STOP",sizes,size,estimate,overBytes,overTokens,Map.of()));
-        var ranges=slice(input,files,tree,request,lengths,best);
+        var ranges=slice(input,files,tree,request,lengths,whole,best);
         return new Pressure("SLICES",sizes,size,estimate,overBytes,overTokens,ranges);
     }
 
+    private static String parent(String path) { return path.substring(0,path.lastIndexOf('/')+1); }
+
     private Map<String,Slice> slice(ObjectNode input,ObjectNode files,Map<String,String> tree,Request request,
-                                    Map<String,Integer> lengths,int allowance) {
-        files.removeAll();
+                                    Map<String,Integer> lengths,Set<String> whole,int allowance) {
+        files.remove(request.paths());
         var ranges=new LinkedHashMap<String,Slice>();
         var fragments=input.putObject("readOnly");
         for (String path:request.paths()) {
             String text=tree.get(path);
             int start=request.reading().offsets().getOrDefault(path,0);
             int total=lengths.get(path);
-            int end=Math.min(start+allowance,total);
+            int end=whole.contains(path) ? total : Math.min(start+allowance,total);
             if (start==0 && end==total) files.put(path,text);
             else {
                 var part=new Slice(start,end,total);

@@ -256,7 +256,12 @@ public class BudgetController {
                     SELECT EXISTS (SELECT 1 FROM project_task_links l WHERE l.task_id=? AND
                         (? OR NOT EXISTS (SELECT 1 FROM project_dispatchable q
                             WHERE q.task_id=l.task_id AND q.status='RUNNING' AND q.owner_id=?)))
-                    """, Boolean.class, context.getTaskId(), purpose == null, context.getOwnerId()))) {
+                    OR EXISTS (SELECT 1 FROM project_idea_runs r WHERE r.task_id=? AND
+                        (? OR NOT EXISTS (SELECT 1 FROM project_idea_dispatchable q
+                            WHERE q.task_id=r.task_id AND q.owner_id=?)))
+                    """, Boolean.class, context.getTaskId(), purpose == null, context.getOwnerId(),
+                    context.getTaskId(), !background || purpose != Purpose.BACKLOG,
+                    context.getOwnerId()))) {
                 throw new ContractException(new ErrorInfo(ErrorCode.RATE_LIMITED,
                         "Жду действующего разрешения проекта и маршрута подписки.", true));
             }

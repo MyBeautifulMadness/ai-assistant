@@ -116,6 +116,26 @@ public final class AssistantCli implements Callable<Integer> {
         return projectCommand("/project");
     }
 
+    @Command(name = "ideas", description = "List private backlog proposals.")
+    int ideas(@Parameters(arity = "0..1", paramLabel = "PAGE") String[] args) throws IOException, InterruptedException {
+        return projectCommand("/ideas", args);
+    }
+
+    @Command(name = "idea", description = "Show a private proposal.")
+    int idea(@Parameters(paramLabel = "NUMBER") int number) throws IOException, InterruptedException {
+        return projectCommand("/idea", String.valueOf(number));
+    }
+
+    @Command(name = "accept", description = "Preview or confirm publishing and approving a proposal.")
+    int accept(@Parameters(arity = "1..2", paramLabel = "IDEA [CODE]") String[] args) throws IOException, InterruptedException {
+        return projectCommand("/accept", args);
+    }
+
+    @Command(name = "decline", description = "Preview or confirm declining a proposal.")
+    int decline(@Parameters(arity = "1..2", paramLabel = "IDEA [CODE]") String[] args) throws IOException, InterruptedException {
+        return projectCommand("/decline", args);
+    }
+
     @Command(name = "backlog", description = "List project issues.")
     int backlog(@Parameters(arity = "0..1", paramLabel = "PAGE") String[] args) throws IOException, InterruptedException {
         return projectCommand("/backlog", args);
@@ -179,6 +199,11 @@ public final class AssistantCli implements Callable<Integer> {
     @Command(name = "changes", description = "Read local development commits and checks.")
     int changes(@Parameters(arity = "1") String number) throws IOException, InterruptedException {
         return projectCommand("/changes", new String[]{number});
+    }
+
+    @Command(name = "refocus", description = "Preview or confirm a complete file for a stopped edit.")
+    int refocus(@Parameters(arity = "2..3", paramLabel = "ISSUE PATH [CODE]") String[] args) throws IOException, InterruptedException {
+        return projectCommand("/refocus", args);
     }
 
     @Command(name = "review", description = "Read the independent plan review.")

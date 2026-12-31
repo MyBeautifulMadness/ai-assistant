@@ -38,6 +38,8 @@ assistant:
     repository: ${PROJECT_GITHUB_REPOSITORY:}
     sync-interval: ${PROJECT_SYNC_INTERVAL:15m}
     scheduler-enabled: ${PROJECT_SCHEDULER_ENABLED:true}
+    ideas-enabled: ${PROJECT_IDEAS_ENABLED:false}
+    issues-token: ${PROJECT_ISSUES_TOKEN:${PROJECT_DELIVERY_TOKEN:}}
     development-enabled: ${PROJECT_DEVELOPMENT_ENABLED:false}
     delivery-enabled: ${PROJECT_DELIVERY_ENABLED:false}
     delivery-token: ${PROJECT_DELIVERY_TOKEN:}

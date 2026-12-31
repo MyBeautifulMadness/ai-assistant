@@ -66,7 +66,11 @@ class BackgroundSampler {
                 SELECT ?, ?, ? AND NOT EXISTS (SELECT 1 FROM tasks WHERE source='BACKGROUND'
                         AND status='QUEUED' AND pause_reason='LLM_UNAVAILABLE'),
                     EXISTS (SELECT 1 FROM tasks t WHERE source='BACKGROUND' AND status IN ('QUEUED','RUNNING')
-                            AND NOT EXISTS (SELECT 1 FROM project_task_links l WHERE l.task_id=t.id))
+                            AND NOT EXISTS (SELECT 1 FROM project_task_links l WHERE l.task_id=t.id)
+                            AND NOT EXISTS (SELECT 1 FROM project_idea_runs r WHERE r.task_id=t.id))
+                    OR EXISTS (SELECT 1 FROM project_idea_dispatchable i JOIN tasks t ON t.id=i.task_id
+                            WHERE ? AND i.owner_id=? AND lower(i.repository)=lower(?) AND i.last_success_at>=?
+                            AND t.status IN ('QUEUED','RUNNING'))
                     OR EXISTS (SELECT 1 FROM project_dispatch_candidates q WHERE owner_id=? AND lower(repository)=lower(?)
                             AND (q.status IS NULL OR q.status IN ('QUEUED','RUNNING') OR (q.stage='REVIEW' AND q.status='SUCCEEDED'))
                             AND last_success_at>=? AND (q.stage<>'DEVELOPMENT' OR ?)
@@ -75,7 +79,8 @@ class BackgroundSampler {
                                 WHERE l.task_id=q.task_id AND l.rereview_of IS NOT NULL)),
                     EXISTS (SELECT 1 FROM tasks WHERE source<>'BACKGROUND' AND status IN ('QUEUED','RUNNING'))
                 ON CONFLICT DO NOTHING
-                """, LocalDate.ofInstant(now, zone), slot, healthy, project.owner(), project.repository(),
+                """, LocalDate.ofInstant(now, zone), slot, healthy, project.ideasEnabled(), project.owner(),
+                project.repository(),project.freshSince(now),project.owner(), project.repository(),
                 project.freshSince(now), project.developmentEnabled(), project.codeReviewEnabled());
         lastSlot = slot;
     }

@@ -42,7 +42,8 @@ class DevlogReport {
                 SELECT count(*) FILTER(WHERE c.state='SETTLED'),coalesce(sum(input_tokens),0),
                   coalesce(sum(cached_tokens),0),coalesce(sum(output_tokens),0),coalesce(sum(cost_usd),0),
                   count(*) FILTER(WHERE c.state IN ('UNKNOWN','HELD'))
-                FROM llm_budget_calls c JOIN project_task_links l ON l.task_id=c.task_id
+                FROM llm_budget_calls c JOIN (SELECT project_id,task_id FROM project_task_links
+                    UNION ALL SELECT project_id,task_id FROM project_idea_runs) l ON l.task_id=c.task_id
                 WHERE l.project_id=? AND c.budget_day=? AND c.workload='BACKGROUND' AND c.state<>'REJECTED'
                 """,(r,i)->new Cost(r.getLong(1),r.getLong(2),r.getLong(3),r.getLong(4),r.getBigDecimal(5),r.getLong(6)),project,day);
         var tasks=db.query("""
@@ -110,7 +111,10 @@ class DevlogReport {
                 WHERE l.project_id=? AND r.created_at>=? AND r.created_at<? AND s.outcome<>'PASSED'
                 """,Integer.class,project,start,end);
         StringBuilder text=new StringBuilder("Дневник разработки · ").append(label(day)).append("\n").append(repo.split("/")[1]);
-        if(tasks.isEmpty() && links.isEmpty() && published.isEmpty() && failed==0) text.append("\n\nЗа день нет завершённых шагов проекта.");
+        int scans=db.queryForObject("SELECT count(*) FROM project_idea_runs WHERE project_id=? AND scan_day=? AND result IS NOT NULL",
+                Integer.class,project,day);
+        if(scans>0) text.append("\n\nПроверены возможные дополнения к бэклогу.");
+        if(scans==0 && tasks.isEmpty() && links.isEmpty() && published.isEmpty() && failed==0) text.append("\n\nЗа день нет завершённых шагов проекта.");
         if(failed>0) text.append("\n\nПовторная проверка выявила проблемы. Требуется доработка.");
         int shown=0;
         for(var item:tasks) {
