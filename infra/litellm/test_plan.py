@@ -25,6 +25,15 @@ def completed(output, model=auth.ASTRA):
 
 
 class GatewayTest(unittest.IsolatedAsyncioTestCase):
+    def test_refusal_prevents_tool_execution_and_preserves_usage(self):
+        response = dict(model=auth.SOL, usage=dict(input_tokens=42,output_tokens=7,total_tokens=49),
+                        output=[dict(type="message", content=[dict(type="refusal", refusal="Declined")]),
+                                dict(type="function_call",call_id="1",name="demo",arguments="{}")])
+        reply = bridge.completion(response, 100)
+        self.assertEqual(reply.choices[0].finish_reason, "content_filter")
+        self.assertFalse(reply.choices[0].message.tool_calls)
+        self.assertEqual(reply.usage.completion_tokens, 7)
+
     def test_usage_preserves_cached_reads_and_writes(self):
         response = dict(model=auth.ASTRA,
                         output=[dict(type="message", content=[dict(type="output_text", text="ok")])],
@@ -205,6 +214,109 @@ class SocketTest(unittest.IsolatedAsyncioTestCase):
 
     async def call(self):
         return await self.provider.acompletion(auth.SOL, self.messages, dict(prompt_cache_key=self.scope))
+
+    async def test_patch_schema_from_litellm_is_fixed_and_scoped_to_one_development_call(self):
+        ws = self.connect.return_value = FakeSocket(ws_answer(), ws_answer())
+        litellm.custom_provider_map = [{"provider":"chatgpt_plan","custom_handler":self.provider}]
+        litellm.utils.custom_llm_setup()
+        await litellm.acompletion(model="chatgpt_plan/"+auth.SOL, stream=False, num_retries=0,
+                messages=self.messages, prompt_cache_key=self.scope,
+                extra_body={"assistant_patch_format":"development_patch_v1","assistant_development_timeout_s":239})
+        await self.call()
+        patch_request, chat = ws.requests
+        fmt = patch_request["text"]["format"]
+        self.assertEqual((fmt["type"], fmt["name"], fmt["strict"]), ("json_schema","development_patch_v1",True))
+        schema = fmt["schema"]
+        for obj, keys in [(schema, ["summary","files","blocked"]),
+                          (schema["properties"]["files"]["items"], ["path","content"])]:
+            self.assertFalse(obj["additionalProperties"])
+            self.assertCountEqual(obj["required"], keys)
+            self.assertCountEqual(obj["properties"], keys)
+        self.assertCountEqual(schema["properties"]["blocked"]["type"], ["string","null"])
+        self.assertNotIn("assistant_patch_format", json.dumps(ws.requests))
+        self.assertNotIn("text", chat)
+        for model, tools in [(auth.ASTRA, None), (auth.SOL, [{}])]:
+            with self.assertRaises(litellm.APIError):
+                bridge.request_body(self.messages, tools, model, patch=True)
+
+    async def test_http_development_uses_same_schema_and_does_not_forward_custom_schema(self):
+        requests = []
+        def respond(req):
+            requests.append(json.loads(req.content))
+            return httpx.Response(200, text=event("response.completed", response=ws_answer()["response"]))
+        client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+        with patch.object(bridge.httpx, "AsyncClient", return_value=client):
+            await self.provider.acompletion(auth.SOL, self.messages,
+                    {"assistant_patch_format":"development_patch_v1","text":{"format":"untrusted"}})
+        self.assertEqual(requests[0]["text"]["format"], bridge.PATCH_FORMAT)
+        self.assertNotIn("untrusted", json.dumps(requests))
+
+    async def test_development_v2_supports_context_requests_only_on_marked_calls(self):
+        ws = self.connect.return_value = FakeSocket(ws_answer(), ws_answer())
+        litellm.custom_provider_map = [{"provider":"chatgpt_plan","custom_handler":self.provider}]
+        litellm.utils.custom_llm_setup()
+        await litellm.acompletion(model="chatgpt_plan/"+auth.SOL, stream=False, num_retries=0,
+                messages=self.messages, prompt_cache_key=self.scope,
+                extra_body={"assistant_patch_format":"development_patch_v2"})
+        await self.call()
+        fmt = ws.requests[0]["text"]["format"]
+        self.assertEqual(fmt["name"],"development_patch_v2")
+        self.assertTrue(fmt["strict"])
+        self.assertFalse(fmt["schema"]["additionalProperties"])
+        self.assertIn("requestedFiles",fmt["schema"]["required"])
+        self.assertEqual(fmt["schema"]["properties"]["requestedFiles"], {"type":"array","items":{"type":"string"}})
+        self.assertNotIn("text",ws.requests[1])
+        self.assertNotIn("requestedFiles",bridge.PATCH_FORMAT["schema"]["properties"])
+
+    async def test_development_timeout_passes_litellm_but_is_not_forwarded(self):
+        for invalid in [True, 241, -1, "300", None]:
+            self.assertEqual(bridge.generation_timeout({"assistant_development_timeout_s":invalid}), 120)
+        ws = self.connect.return_value = FakeSocket(ws_answer())
+        litellm.custom_provider_map = [{"provider":"chatgpt_plan","custom_handler":self.provider}]
+        litellm.utils.custom_llm_setup()
+        with patch.object(bridge.asyncio, "timeout", wraps=asyncio.timeout) as timeout:
+            await litellm.acompletion(model="chatgpt_plan/" + auth.SOL, stream=False, num_retries=0,
+                    messages=self.messages, prompt_cache_key=self.scope,
+                    extra_body={"assistant_development_timeout_s":237})
+            timeout.assert_any_call(237)
+        self.assertNotIn("assistant_development_timeout_s",json.dumps(ws.requests))
+
+    async def test_schema_error_is_redacted_and_does_not_trigger_a_second_request(self):
+        error = dict(code="invalid_json_schema", param="text.format.schema", message="PRIVATE_FRAGMENT")
+        ws = self.connect.return_value = FakeSocket(dict(type="error",error=error))
+        with patch("builtins.print") as log, patch.object(bridge.httpx, "AsyncClient") as http:
+            with self.assertRaises(litellm.APIError):
+                await self.provider.acompletion(auth.SOL, self.messages, dict(prompt_cache_key=self.scope,
+                        assistant_patch_format="development_patch_v1"))
+            http.assert_not_called()
+        self.assertEqual(len(ws.requests), 1)
+        self.assertIn("development_schema_rejected",str(log.call_args_list))
+        self.assertNotIn("PRIVATE_FRAGMENT",str(log.call_args_list))
+
+    async def test_timeout_after_send_is_504_without_replay(self):
+        class SlowSocket(FakeSocket):
+            async def send(self, payload):
+                await super().send(payload)
+                await asyncio.sleep(10)
+        ws = self.connect.return_value = SlowSocket()
+        with patch.object(bridge.httpx, "AsyncClient") as http, self.assertRaises(litellm.APIError) as error:
+            await self.provider.acompletion(auth.SOL,self.messages,
+                    dict(prompt_cache_key=self.scope,assistant_development_timeout_s=1))
+        self.assertEqual(error.exception.status_code,504)
+        self.assertEqual(len(ws.requests),1)
+        self.assertEqual(ws.state,bridge.State.CLOSED)
+        http.assert_not_called()
+
+    async def test_http_timeout_uses_the_same_504(self):
+        self.connect.side_effect = OSError("no handshake")
+        def delayed(request):
+            raise httpx.ReadTimeout("upstream timeout")
+        client = httpx.AsyncClient(transport=httpx.MockTransport(delayed))
+        with patch.object(bridge.httpx,"AsyncClient",return_value=client) as factory, self.assertRaises(litellm.APIError) as error:
+            await self.provider.acompletion(auth.SOL,self.messages,
+                    dict(prompt_cache_key=self.scope,assistant_development_timeout_s=180))
+        self.assertEqual(error.exception.status_code,504)
+        factory.assert_called_once_with(timeout=180)
 
     async def test_real_litellm_dispatch_replays_only_current_java_input(self):
         ws = self.connect.return_value = FakeSocket(ws_answer(), ws_answer(1700))

@@ -31,9 +31,21 @@ management:
       show-details: never
 assistant:
   project:
+    devlog-from: ${DEVLOG_FROM:}
+    devlog-time: ${DEVLOG_TIME:23:30}
+    devlog-pages: ${DEVLOG_PAGES:false}
+    devlog-channel: ${DEVLOG_TELEGRAM_CHANNEL:}
     repository: ${PROJECT_GITHUB_REPOSITORY:}
     sync-interval: ${PROJECT_SYNC_INTERVAL:15m}
     scheduler-enabled: ${PROJECT_SCHEDULER_ENABLED:true}
+    development-enabled: ${PROJECT_DEVELOPMENT_ENABLED:false}
+    delivery-enabled: ${PROJECT_DELIVERY_ENABLED:false}
+    delivery-token: ${PROJECT_DELIVERY_TOKEN:}
+    auto-merge: ${PROJECT_AUTO_MERGE:false}
+    code-review-enabled: ${PROJECT_CODE_REVIEW_ENABLED:false}
+    development-retry-task: ${PROJECT_DEVELOPMENT_RETRY_TASK:}
+    development-retry-unknown-task: ${PROJECT_DEVELOPMENT_RETRY_UNKNOWN_TASK:}
+    development-image: ${PROJECT_DEVELOPMENT_IMAGE:assistant-game-checks:local}
     questions-from: ${PROJECT_QUESTIONS_FROM:18:00}
     questions-until: ${PROJECT_QUESTIONS_UNTIL:22:00}
     notify-questions: ${PROJECT_NOTIFY_QUESTIONS:true}

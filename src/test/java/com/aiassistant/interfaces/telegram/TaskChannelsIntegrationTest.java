@@ -27,6 +27,7 @@ import com.aiassistant.contracts.llm.Message;
 import com.aiassistant.contracts.llm.Role;
 import com.aiassistant.memory.JdbcMessageHistory;
 import com.aiassistant.mcp.DemoMcpServer;
+import com.aiassistant.project.DevelopmentFixture;
 import java.util.List;
 import com.aiassistant.contracts.memory.ConversationService;
 import com.aiassistant.contracts.memory.ContextManager;
@@ -124,6 +125,10 @@ class TaskChannelsIntegrationTest {
             assertThat(summary).contains("team/game", "На рассмотрении 1");
             bot.handleUpdate(52, message(TELEGRAM_USER, TELEGRAM_USER, "private", "/project"));
             verify(client).send(TELEGRAM_USER, summary);
+            String devlog=projectCommand(api, "/devlog");
+            assertThat(devlog).contains("Дневник разработки","Предпросмотр","Расход проекта");
+            bot.handleUpdate(520, message(TELEGRAM_USER,TELEGRAM_USER,"private","/devlog"));
+            verify(client).send(TELEGRAM_USER,devlog);
             var card = projectCommand(api, "/issue 1");
             assertThat(card).contains("Сборка", "☐ Запуск", "https://github.com/team/game/issues/1");
             bot.handleUpdate(53, message(TELEGRAM_USER, TELEGRAM_USER, "private", "/issue 1"));
@@ -186,15 +191,42 @@ class TaskChannelsIntegrationTest {
 
     @Test
     void schedulesApprovedProjectAnalysisWithAnIsolatedPromptAndKeepsTheResultAcrossRestart() throws Exception {
-        exercisePlanRevisions(false);
+        exercisePlanRevisions(false, null);
     }
 
     @Test
     void twoRejectedCorrectionsEscalateToTheOwnerWithoutSchedulingAnotherModelCall() throws Exception {
-        exercisePlanRevisions(true);
+        exercisePlanRevisions(true, null);
     }
 
-    private void exercisePlanRevisions(boolean exhaust) throws Exception {
+    @Test
+    @EnabledIfEnvironmentVariable(named = "RUN_DEVELOPMENT_TEST", matches = "true")
+    void developsApprovedPlanAndRepairsFailingTestAcrossRestarts(@TempDir Path root) throws Exception {
+        exercisePlanRevisions(false, new DevelopmentFixture(root));
+    }
+
+    @Test
+    @EnabledIfEnvironmentVariable(named = "RUN_DEVELOPMENT_TEST", matches = "true")
+    void stopsAfterTwoRejectedCorrectionsAcrossRestarts(@TempDir Path root) throws Exception {
+        exercisePlanRevisions(false, new DevelopmentFixture(root), true);
+    }
+
+    @Test
+    @EnabledIfEnvironmentVariable(named = "RUN_DEVELOPMENT_TEST", matches = "true")
+    void rechecksLegacyTipAndStopsAfterTwoFailedCodeFixes(@TempDir Path root) throws Exception {
+        exercisePlanRevisions(false, new DevelopmentFixture(root), false, true);
+    }
+
+    private void exercisePlanRevisions(boolean exhaust, DevelopmentFixture developer) throws Exception {
+        exercisePlanRevisions(exhaust, developer, false);
+    }
+
+    private void exercisePlanRevisions(boolean exhaust, DevelopmentFixture developer, boolean rejectLast) throws Exception {
+        exercisePlanRevisions(exhaust, developer, rejectLast, false);
+    }
+
+    private void exercisePlanRevisions(boolean exhaust, DevelopmentFixture developer, boolean rejectLast,
+                                       boolean failChecks) throws Exception {
         prepareDatabase();
         var github = mock(com.aiassistant.integrations.PublicApiHttp.class);
         var meta = json.readTree("{\"full_name\":\"team/game\",\"id\":123,\"has_issues\":true}");
@@ -204,7 +236,7 @@ class TaskChannelsIntegrationTest {
                   "repository_url":"https://api.github.com/repos/team/game","state":"open","labels":[],
                   "milestone":null,"updated_at":"2026-12-27T01:02:03Z","issue_dependencies_summary":{"total_blocked_by":0}}]
                 """);
-        var head = json.createObjectNode().put("sha", "a".repeat(40));
+        var head = json.createObjectNode().put("sha", developer == null ? "a".repeat(40) : developer.base());
         head.putObject("commit").putObject("tree").put("sha", "b".repeat(40));
         var tree = json.createObjectNode().put("sha", "b".repeat(40)).put("truncated", false);
         var entries = tree.putArray("tree");
@@ -243,9 +275,11 @@ class TaskChannelsIntegrationTest {
                     {"goal":"План проверки сборки","scope":"Сборка Linux","outside":"Сеть",
                      "references":[{"file":"docs/GDD.md","rule":"Две стороны"},
                                    {"file":"docs/ARCHITECTURE.md","rule":"Godot .NET"}],
-                     "steps":["Собрать","Запустить игру"],"risks":["Нужна версия SDK"],
+                     "steps":["%s","Запустить игру"],"risks":["Нужна версия SDK"],
                      "checks":[{"n":1,"step":2,"test":"Запустить игру","expected":"Открылось окно"}]}
-                    """));
+                    """.formatted(developer == null ? "Собрать" :
+                        "Описать в README сборку независимой библиотеки правил на C# с обязательной проверкой исходников. "
+                        + "Создать отдельный проект библиотеки с примером значения для проверки при запуске тестовой сцены.")));
             gateway.replies.add(answer("""
                     {"checks":[{"n":1,"reason":"Возможен зависший процесс","blockers":[
                     {"kind":"MISSING","requirement":"Запуск","fix":"Проверить тайм-аут"}],"advice":[]}],"globalFix":""}
@@ -274,11 +308,64 @@ class TaskChannelsIntegrationTest {
             gateway.replies.add(answer("""
                     {"checks":[{"n":1,"reason":"Шаг 2 проверяет открытие окна","blockers":[],"advice":["Сохранить лог"]}],"globalFix":""}
                     """));
-            int total = exhaust ? 11 : 5;
+            if (developer != null) {
+                gateway.replies.add(chat(200, """
+                        {"model":"assistant-sol","usage":{"prompt_tokens":8084,"completion_tokens":13000},
+                         "choices":[{"finish_reason":"length","message":{"role":"assistant","content":null}}]}
+                        """));
+                gateway.replies.add(chat(504,"{\"error\":{\"message\":\"Plan generation timed out.\"}}"));
+                gateway.replies.add(answer("""
+                        {"summary":"Команда сборки","files":[{"path":"README.md","content":"dotnet build game/Rules"}],"blocked":null}
+                        """));
+                gateway.replies.add(answer("""
+                        {"summary":"Первый ответ","files":[{"path":"tools/probe.toml","content":"UNSAVED_FIXTURE_A"}],"blocked":null}
+                        """));
+                gateway.replies.add(answer("""
+                        {"summary":"Повтор","files":[{"path":"README.md","content":"dotnet build game/Rules"}],"blocked":null}
+                        """));
+                if (rejectLast) gateway.replies.add(answer("""
+                        {"summary":"Нечего сохранять","files":[],"blocked":null}
+                        """));
+                else {
+                    gateway.replies.add(answer(developer.answer(1).replace("=> 41;", "=> MissingSymbol;")));
+                    if (failChecks) {
+                        for (int failed=1; failed<=2; failed++) gateway.replies.add(answer("""
+                                {"summary":"Попытка","files":[{"path":"game/Rules/Rules.cs",
+                                 "content":"public static class Rules { public static int Value => MissingSymbol%d; }"}],"blocked":null}
+                                """.formatted(failed)));
+                    } else {
+                        gateway.replies.add(answer("""
+                                {"summary":"Исправлена компиляция","files":[{"path":"game/Rules/Rules.cs",
+                                 "content":"public static class Rules { public static int Value => 41; }"}],"blocked":null}
+                                """));
+                        gateway.replies.add(answer(developer.answer(2)));
+                        gateway.replies.add(answer("""
+                                {"summary":"","files":[],"blocked":null,"requestedFiles":["tools/zzz.md"]}
+                                """));
+                        gateway.replies.add(answer(developer.answer(3)));
+                        gateway.replies.add(answer("""
+                                {"evidence":[],"findings":[{"severity":"MAJOR","path":"game/Rules/Rules.cs","line":1,
+                                 "problem":"Тестовый дефект запуска","fix":"Использовать константу","test":"VerifyValue"}],"limitation":null}
+                                """));
+                        gateway.replies.add(answer("""
+                                {"summary":"Исправление после ревью","files":[{"path":"game/Rules/Rules.cs",
+                                 "content":"public static class Rules { public const int Value = 42; }"}],"blocked":null}
+                                """));
+                        gateway.replies.add(answer("""
+                                {"evidence":[{"n":1,"path":"game/Rules/Rules.cs","line":1,"reason":"Проверка константы"}],
+                                 "findings":[],"limitation":null}
+                                """));
+                    }
+                }
+            }
+            String retryTask = "";
+            String unknownTask = "";
+            int total = exhaust || rejectLast ? 11 : failChecks ? 13 : developer != null ? 18 : 5;
             for (int pass = 0; pass <= total; pass++) {
                 var builder = new SpringApplicationBuilder(AssistantApplication.class);
                 builder.initializers(ctx -> {
                     var beans = (GenericApplicationContext) ctx;
+                    if (developer != null) developer.install(beans);
                     beans.registerBean("fakeGitHub", com.aiassistant.integrations.PublicApiHttp.class,
                             () -> github, bd -> bd.setPrimary(true));
                     beans.registerBean("fakeLimits", SubscriptionMonitor.class, () -> limits, bd -> bd.setPrimary(true));
@@ -286,6 +373,12 @@ class TaskChannelsIntegrationTest {
                 var start = java.sql.Timestamp.from(Instant.now());
                 var clock = java.time.LocalTime.now(ZoneOffset.UTC).withNano(0);
                 try (var app = launch(builder, true, false, "--assistant.project.repository=team/game",
+                        "--assistant.project.development-enabled=" + (developer != null),
+                        "--assistant.project.code-review-enabled=" + (pass>=15),
+                        "--assistant.project.delivery-enabled=false",
+                        "--assistant.llm.window-tokens=32768",
+                        "--assistant.project.development-retry-task=" + retryTask,
+                        "--assistant.project.development-retry-unknown-task=" + unknownTask,
                         "--assistant.budget.zone=UTC", "--assistant.project.questions-from=" + clock.minusHours(1),
                         "--assistant.project.questions-until=" + clock.plusHours(1),
                         "--assistant.llm.base-url=" + gateway.baseUrl(), "--assistant.llm.api-key=demo-virtual-key",
@@ -302,8 +395,12 @@ class TaskChannelsIntegrationTest {
                         assertThat(projectCommand(api, approval)).contains("Одобрено");
                     }
                     int expectedCalls = Math.min(total, pass + 1);
-                    for (int i = 0; i < 150 && db.queryForObject(
-                            "SELECT count(*) FROM tasks WHERE status='SUCCEEDED'", Integer.class) < expectedCalls; i++) {
+                    // Only the developer fixture counts its intentional failures as completed calls.
+                    for (int i = 0; i < (developer!=null && pass>=5 ? 1500 : 150) && db.queryForObject(
+                            "SELECT count(*) FROM tasks WHERE status='SUCCEEDED' OR (? AND status='FAILED' AND error->>'code' IN ('OUTPUT_LIMIT','TIMEOUT','PATCH_REJECTED'))",
+                            Integer.class, developer != null) < expectedCalls; i++) {
+                        if (developer != null && db.queryForObject("SELECT count(*) FROM tasks WHERE status IN ('FAILED','SUCCEEDED')",Integer.class)
+                                >= expectedCalls) break;
                         Thread.sleep(100);
                     }
                     var report = projectCommand(api, "/progress 1");
@@ -439,6 +536,179 @@ class TaskChannelsIntegrationTest {
                         }
                         continue;
                     }
+                    if (developer != null) {
+                        if (pass == 5) {
+                            assertThat(report).contains("разработка · шаг 1", "OUTPUT_LIMIT");
+                            assertThat(db.queryForObject("SELECT count(*) FROM project_dispatchable",Integer.class)).isZero();
+                            assertThat(db.queryForObject("SELECT count(*) FROM project_development_steps",Integer.class)).isZero();
+                            retryTask = db.queryForObject("SELECT id::text FROM tasks WHERE status='FAILED'",String.class);
+                            var request=gateway.calls.stream().skip(5).findFirst().orElseThrow().body();
+                            assertThat(request.path("max_completion_tokens").asInt()).isEqualTo(12288);
+                            assertThat(request.at("/extra_body/assistant_development_timeout_s").asInt()).isBetween(1,215);
+                            assertThat(request.at("/extra_body/assistant_patch_format").asText()).isEqualTo("development_patch_v2");
+                            db.update("UPDATE llm_budget_calls SET started_at=now()-interval '10 minutes', "
+                                    + "finished_at=now()-interval '9 minutes'");
+                            continue;
+                        }
+                        if (pass == 6) {
+                            assertThat(report).contains("TIMEOUT","Расход не подтверждён","резерв сохранён");
+                            assertThat(db.queryForObject("SELECT count(*) FROM project_development_steps",Integer.class)).isZero();
+                            unknownTask = db.queryForObject("SELECT task_id::text FROM llm_budget_calls WHERE state='UNKNOWN'",String.class);
+                            // Only the synthetic fixture advances time. Never clear the ambiguous charge.
+                            db.update("UPDATE tasks SET started_at=now()-interval '10 minutes',deadline=now()-interval '5 minutes' "
+                                    + "WHERE id::text=?",unknownTask);
+                            db.update("UPDATE llm_budget_calls SET task_deadline=now()-interval '5 minutes' WHERE task_id::text=?",unknownTask);
+                            db.update("UPDATE llm_budget_calls SET started_at=now()-interval '10 minutes', "
+                                    + "finished_at=now()-interval '9 minutes'");
+                            continue;
+                        }
+                        assertThat(report).doesNotContain("ошибка ·");
+                        assertThat(projectCommand(api, "/review 1")).contains("Ревью пройдено", "Сохранить лог");
+                        assertThat(projectCommand(api, "/analysis 1")).contains(developer.base());
+                        String changes = projectCommand(api,"/changes 1");
+                        bot.handleUpdate(97,message(TELEGRAM_USER,TELEGRAM_USER,"private","/changes 1"));
+                        verify(client).send(TELEGRAM_USER,changes);
+                        assertThat(gateway.calls).as(report + "\n" + changes).hasSize(expectedCalls);
+                        if (pass == 4) assertThat(changes).contains("пока нет");
+                        if (pass == 7) {
+                            assertThat(changes).contains("шаг 1 · часть 1/2","README.md");
+                            assertThat(report).contains("шаг 1 · часть 2/2");
+                        }
+                        if (pass==8 || pass==9) {
+                            assertThat(report).contains("PATCH_REJECTED",pass==8 ? "EXTENSION" : "UNCHANGED",
+                                    "Исправление ответа " + (pass-7) + "/2").doesNotContain("UNSAVED_FIXTURE_A");
+                            assertThat(db.queryForObject("SELECT count(*) FROM project_development_steps",Integer.class)).isOne();
+                        }
+                        if (pass==9 || pass==10) {
+                            var body=gateway.calls.stream().skip(pass).findFirst().orElseThrow().body();
+                            var prompt=json.readTree(body.at("/messages/2/content").asText());
+                            assertThat(prompt.at("/correction/attempt").asInt()).isEqualTo(pass-8);
+                            assertThat(prompt.at("/correction/violation").asText()).contains(pass==9 ? "EXTENSION" : "UNCHANGED");
+                            assertThat(prompt.toString()).doesNotContain("UNSAVED_FIXTURE_A");
+                        }
+                        if (rejectLast && pass>=10) {
+                            assertThat(report).contains("PATCH_REJECTED", "FILE_COUNT", "исчерпаны 2 исправления",
+                                    "нет свободного шага");
+                            assertThat(db.queryForObject("SELECT count(*) FROM project_development_steps",Integer.class)).isOne();
+                            assertThat(db.queryForObject("SELECT count(*) FROM project_task_links WHERE dev_correction>0",
+                                    Integer.class)).isEqualTo(2);
+                            assertThat(db.queryForObject("SELECT count(*) FROM project_dispatchable",Integer.class)).isZero();
+                            continue;
+                        }
+                        if (pass == 10) {
+                            assertThat(changes).contains("REPAIR","MissingSymbol","game/Rules/Rules.cs","шаг 1 · часть 2/2",
+                                    "исправление ответа 2/2").doesNotContain("UNSAVED_FIXTURE_A");
+                            assertThat(report).contains("Исправление кода 1/2","шаг 1 · часть 2/2");
+                            assertThat(db.queryForObject("SELECT dev_turn FROM project_pipeline",Integer.class)).isEqualTo(2);
+                            // Simulate the last successful save on the pre-checks schema.
+                            if (failChecks) db.update("""
+                                    UPDATE project_development_steps SET outcome='STEP', intermediate_passed=NULL,
+                                        verified_at=NULL, image_digest=NULL, checks='unverified'
+                                    WHERE outcome='REPAIR'
+                                    """);
+                        }
+                        if (failChecks && pass>=11) {
+                            assertThat(changes).contains("MissingSymbol","исправление кода 1/2");
+                            assertThat(db.queryForObject("SELECT dev_turn FROM project_pipeline",Integer.class)).isEqualTo(2);
+                            if (pass==11) assertThat(report).contains("Исправление кода 2/2");
+                            else {
+                                assertThat(changes).contains("BLOCKED","исправление кода 2/2","MissingSymbol2");
+                                assertThat(report).contains("разработка остановлена");
+                                assertThat(db.queryForObject("SELECT count(*) FROM project_dispatchable",Integer.class)).isZero();
+                            }
+                            db.update("UPDATE llm_budget_calls SET started_at=now()-interval '10 minutes', "
+                                    + "finished_at=now()-interval '9 minutes'");
+                            continue;
+                        }
+                        if (pass == 11) {
+                            assertThat(changes).contains("исправление кода 1/2","Промежуточная проверка пройдена");
+                            var request=gateway.calls.stream().skip(11).findFirst().orElseThrow().body();
+                            var input=json.readTree(request.at("/messages/2/content").asText());
+                            assertThat(input.path("intermediateRepair").asInt()).isOne();
+                            assertThat(input.path("diagnostics").asText()).contains("MissingSymbol","Rules.cs");
+                            assertThat(input.path("files").path("game/Rules/Rules.cs").asText()).contains("MissingSymbol");
+                            assertThat(input.has("correction")).isFalse();
+                            assertThat(db.queryForObject("SELECT dev_turn FROM project_pipeline",Integer.class)).isEqualTo(3);
+                        }
+                        if (pass == 12) assertThat(changes).contains("REPAIR","VerifyValue");
+                        if (pass == 13) {
+                            var request=gateway.calls.stream().skip(13).findFirst().orElseThrow().body();
+                            var first=json.readTree(request.at("/messages/2/content").asText());
+                            assertThat(first.path("files").has("tools/zzz.md")).isFalse();
+                            assertThat(changes).contains("CONTEXT","tools/zzz.md","Запрос файлов 1/2");
+                            assertThat(report).contains("Дополнение контекста 1/2").doesNotContain("нужен разбор владельца");
+                            assertThat(db.queryForObject("SELECT count(*) FROM project_context_requests WHERE origin='MODEL'", Integer.class)).isOne();
+                        }
+                        if (pass == 14) {
+                            assertThat(changes).contains("PASSED","xUnit","Godot","REPAIR");
+                            assertThat(report).contains("ожидает ревью кода");
+                            assertThat(db.queryForObject("SELECT count(*) FROM project_dispatchable",Integer.class)).isZero();
+                            assertThat(db.queryForObject("""
+                                    SELECT count(*) FROM llm_budget_calls WHERE workload='BACKGROUND'
+                                    AND state='SETTLED' AND routing_reason='DEVELOPMENT'
+                                    """,Integer.class)).isEqualTo(9);
+                            assertThat(db.queryForObject("SELECT count(*) FROM project_development_steps WHERE verified_at IS NOT NULL AND image_digest IS NOT NULL",
+                                    Integer.class)).isEqualTo(5);
+                            assertThat(db.queryForList("SELECT dev_retry_of::text FROM project_task_links WHERE dev_retry_of IS NOT NULL AND dev_correction=0 AND dev_fix=0 AND dev_context_source IS NULL",
+                                    String.class)).containsExactlyInAnyOrder(retryTask,unknownTask);
+                            assertThat(db.queryForList("SELECT dev_correction::int FROM project_task_links WHERE dev_correction>0 ORDER BY 1",
+                                    Integer.class)).containsExactly(1,2);
+                            assertThat(db.queryForObject("SELECT count(*) FROM llm_budget_calls WHERE state='UNKNOWN' AND maximum_usd>0 AND cost_usd IS NULL",
+                                    Integer.class)).isOne();
+                            assertThat(db.queryForObject("SELECT count(*) FROM project_deliveries",Integer.class)).isZero();
+                            var branch = db.queryForObject("SELECT 'agent/issue-1-r1-d'||decision_version FROM project_pipeline",String.class);
+                            developer.verify(db.queryForObject("SELECT dev_commit FROM project_pipeline",String.class),branch);
+                            var repair = gateway.calls.stream().skip(14).findFirst().orElseThrow().body();
+                            var expanded=json.readTree(repair.at("/messages/2/content").asText());
+                            assertThat(expanded.path("contextRound").asInt()).isOne();
+                            assertThat(expanded.path("files").path("tools/zzz.md").asText()).isEqualTo("z".repeat(30000));
+                            assertThat(changes).contains("дополнение 1/2","Контекст · файлов");
+                            assertThat(repair.at("/extra_body/assistant_development_timeout_s").asInt()).isBetween(1,155);
+                            assertThat(repair.at("/messages/2/content").asText()).contains("VerifyValue","41","diagnostics",
+                                    "Сохранить лог","testing/SKILL.md","Окно 1280×720","Linux")
+                                    .doesNotContain("PRIVATE_FIXTURE_DO_NOT_SEND","never-expose-me");
+                            assertThat(repair.has("tools")).isFalse();
+                            developer.verifyRecheck(app);
+                            assertThat(projectCommand(api,"/codereview 1")).contains("пока нет");
+                        }
+                        if (pass>=15) {
+                            String review = projectCommand(api,"/codereview 1");
+                            bot.handleUpdate(98,message(TELEGRAM_USER,TELEGRAM_USER,"private","/codereview 1"));
+                            verify(client).send(TELEGRAM_USER,review);
+                            assertThat(review).as(report).contains("Astra","MAJOR","game/Rules/Rules.cs:1","VerifyValue");
+                            var call=gateway.calls.stream().skip(15).findFirst().orElseThrow().body();
+                            assertThat(call.at("/messages/0/content").asText()).contains("Astra");
+                            assertThat(call.at("/messages/2/content").asText()).contains("Rules.cs","reviewSkill","xUnit","Isolated fixture","Окно 1280×720")
+                                    .doesNotContain("tools/zzz.md","PRIVATE_FIXTURE_DO_NOT_SEND","never-expose-me","Исправлена компиляция");
+                            assertThat(call.has("tools")).isFalse();
+                            if (pass==15) assertThat(report).contains("доработка после ревью кода 1/2");
+                            if (pass>=16) {
+                                var fix=gateway.calls.stream().skip(16).findFirst().orElseThrow().body();
+                                assertThat(fix.at("/messages/0/content").asText()).contains("Sol");
+                                assertThat(fix.at("/messages/2/content").asText()).contains("CODE_REVIEW","Тестовый дефект запуска");
+                                assertThat(changes).contains("после ревью 1/2","PASSED");
+                            }
+                            if (pass>=17) {
+                                if (pass==total) {
+                                    developer.verifyReviewTransitions(app);
+                                    developer.verifyDelivery(app);
+                                    String pull=projectCommand(api,"/pr 1");
+                                    assertThat(pull).contains("PR пока нет","CODE_REVIEWED");
+                                    bot.handleUpdate(99,message(TELEGRAM_USER,TELEGRAM_USER,"private","/pr 1"));
+                                    verify(client).send(TELEGRAM_USER,pull);
+                                }
+                                assertThat(review).contains("Код одобрен","К1","Проход 2");
+                                assertThat(report).contains("код одобрен Astra","/pr 1");
+                                assertThat(db.queryForObject("SELECT count(DISTINCT commit_sha) FROM project_code_reviews",Integer.class)).isEqualTo(2);
+                                assertThat(db.queryForObject("SELECT count(*) FROM project_deliveries",Integer.class)).isZero();
+                                assertThat(db.queryForObject("SELECT count(*) FROM project_dispatch_candidates",Integer.class)).isZero();
+                                assertThat(db.queryForObject("SELECT count(*) FROM llm_budget_calls WHERE routing_reason='REVIEW' AND state='SETTLED'",Integer.class)).isEqualTo(2);
+                            }
+                        }
+                        db.update("UPDATE llm_budget_calls SET started_at=now()-interval '10 minutes', "
+                                + "finished_at=now()-interval '9 minutes'");
+                        continue;
+                    }
                     assertThat(projectCommand(api, "/review 1")).contains("Ревью пройдено", "Sol", "Шаг 2", "Сохранить лог");
                     assertThat(projectCommand(api, "/estimate 1")).contains("Сложность", "Sol", "Astra");
                     assertThat(report).contains("разбор готов", "План проверки сборки");
@@ -494,7 +764,8 @@ class TaskChannelsIntegrationTest {
                             "godot-development/SKILL.md").doesNotContain("code-review/SKILL.md");
                 }
             }
-            verify(github, times(1)).get(argThat(uri -> uri.getPath().endsWith("/commits/HEAD")), anyMap(), any());
+            verify(github, times(developer==null ? 1 : rejectLast ? 8 : failChecks ? 13 : 22))
+                    .get(argThat(uri -> uri.getPath().endsWith("/commits/HEAD")), anyMap(), any());
         }
     }
 

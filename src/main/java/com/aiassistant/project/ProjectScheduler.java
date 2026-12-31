@@ -16,6 +16,7 @@ import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
 import java.time.Instant;
+import java.time.format.DateTimeFormatter;
 import java.util.UUID;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -30,20 +31,28 @@ class ProjectScheduler {
     private final OwnerIdentity owner;
     private final TaskService tasks;
     private final ProjectAdmission admission;
+    private final ProjectDeveloper developer;
     private final boolean worker;
+    private final String retryTask;
+    private final String retryUnknownTask;
     private final java.util.concurrent.ScheduledExecutorService timer = Executors.newSingleThreadScheduledExecutor(
             Thread.ofPlatform().daemon().name("project-scheduler").factory());
 
     ProjectScheduler(JdbcTemplate db, PlatformTransactionManager transactions, ProjectWindow window,
-            OwnerIdentity owner, TaskService tasks, ProjectAdmission admission,
-            @Value("${assistant.task.worker.enabled:false}") boolean worker) {
+            OwnerIdentity owner, TaskService tasks, ProjectAdmission admission, ProjectDeveloper developer,
+            @Value("${assistant.task.worker.enabled:false}") boolean worker,
+            @Value("${assistant.project.development-retry-task:}") String retryTask,
+            @Value("${assistant.project.development-retry-unknown-task:}") String retryUnknownTask) {
         this.db = db;
         this.tx = new TransactionTemplate(transactions);
         this.window = window;
         this.owner = owner;
         this.tasks = tasks;
         this.admission = admission;
+        this.developer = developer;
         this.worker = worker;
+        this.retryTask = retryTask.strip();
+        this.retryUnknownTask = retryUnknownTask.strip();
     }
 
     @EventListener(ApplicationReadyEvent.class)
@@ -62,17 +71,26 @@ class ProjectScheduler {
     void stop() { timer.shutdownNow(); }
 
     record Step(UUID project, int number, int revision, long version, int round, String stage,
-                UUID reviewOf, UUID revisionOf, int rework, Purpose purpose) {
+                UUID reviewOf, UUID revisionOf, int rework, Purpose purpose, int turn, UUID verdict, UUID retryOf,
+                String position, int correction, int fix, UUID unchecked, UUID contextSource, int contextRound,
+                int codeRound, UUID codeStep, int codePart) {
         String action() {
             return switch (stage) {
                 case "PLAN_REVIEW" -> "Ревью плана";
+                case "REVIEW" -> "Ревью кода Astra · проход " + (codeRound+1) + " · часть " + codePart;
                 case "PLAN_REVISION" -> "Доработка плана";
+                case "DEVELOPMENT" -> unchecked != null ? "Проверка предыдущего коммита" :
+                        (contextRound>0 ? "Дополнение контекста " + contextRound + "/2"
+                        : correction>0 ? "Исправление ответа " + correction + "/2"
+                        : fix>0 ? "Исправление кода " + fix + "/2"
+                        : codeRound>0 ? "Доработка после ревью " + codeRound + "/2"
+                        : retryOf == null ? "Разработка" : "Повтор разработки") + " · " + position;
                 default -> "Анализ";
             };
         }
     }
 
-    String summary(ProjectService.Status status) {
+    String summary(ProjectService.Status status, DateTimeFormatter time) {
         if (status.paused()) return "Проект на паузе · /resume.";
         if (!worker || !window.enabled()) return "Планировщик отключён. Проверьте TASK_WORKER_ENABLED и PROJECT_SCHEDULER_ENABLED.";
         if (status.syncing()) return "Жду завершения синхронизации с GitHub.";
@@ -83,26 +101,79 @@ class ProjectScheduler {
         if (status.approved() == 0) return "Жду одобрения открытых задач владельцем.";
         var proposed = next();
         if (proposed == null) {
+            if (window.developmentEnabled()) {
+                var pending=developer.pendingCoverage();
+                if (pending!=null) return localCheck("Повторная проверка покрытия",pending.target().number(),time);
+            }
             boolean busy = Boolean.TRUE.equals(db.queryForObject("""
                     SELECT EXISTS (SELECT 1 FROM tasks WHERE source<>'BACKGROUND' AND status IN ('QUEUED','RUNNING'))
                     """, Boolean.class));
             if (busy) return "Приоритет у поручения владельца.";
             return "Сейчас нет свободного шага для запуска.";
         }
+        if (proposed.unchecked()!=null) return localCheck("Промежуточная проверка текущего коммита",proposed.number(),time);
         var decision = admission.check(proposed.purpose());
         return "Далее · " + proposed.action() + " · №"
                 + proposed.number() + " · ред. " + proposed.revision()
                 + "\n" + (decision.ready() ? "Предварительный выбор · " : "") + decision.detail();
     }
 
+    private String localCheck(String title, int number, DateTimeFormatter time) {
+        var now=Instant.now();
+        var reason=window.waitReason(now);
+        var next=window.nextStart(now);
+        return title + " · №" + number + (reason==null ? "" : "\n" + reason
+                + (next.isAfter(now) ? " Ближайшее окно с " + time.format(next) + "." : ""));
+    }
+
     Step next() { return next(false); }
+
+    boolean codeReviewEnabled() { return window.codeReviewEnabled(); }
+    boolean developmentEnabled() { return window.developmentEnabled(); }
 
     private Step next(boolean skipAstra) {
         return db.query("""
-                SELECT q.project_id,q.number,q.revision,q.decision_version,q.analysis_round,q.stage,q.analysis_id,q.author_model,q.feedback_id,q.rework_round
-                FROM project_dispatchable q
+                SELECT q.project_id,q.number,q.revision,q.decision_version,q.analysis_round,q.stage,q.analysis_id,q.author_model,
+                       q.feedback_id,q.rework_round,q.dev_turn,
+                       CASE WHEN q.status='FAILED' OR q.dev_outcome='CONTEXT' OR (q.status IS NULL AND saved.intermediate_passed IS FALSE)
+                            THEN q.task_id END,
+                       pos.plan_step,pos.part_index,pos.part_count,pos.repair_number,
+                       CASE WHEN q.dev_outcome='CONTEXT' THEN latest.dev_correction
+                            WHEN q.status='FAILED' THEN latest.dev_correction +
+                            CASE WHEN q.error_code='PATCH_REJECTED' THEN 1 ELSE 0 END ELSE 0 END AS correction,
+                       CASE WHEN q.status='FAILED' OR q.dev_outcome='CONTEXT' THEN latest.dev_fix
+                            WHEN saved.intermediate_passed IS FALSE THEN latest.dev_fix+1 ELSE 0 END AS fix,
+                       CASE WHEN q.status IS NULL AND q.dev_outcome='STEP' AND saved.verified_at IS NULL
+                            THEN saved.task_id END AS unchecked,
+                       req.task_id AS context_source,coalesce(req.round_no,0) AS context_round,
+                       q.code_round,q.code_step,q.code_part
+                FROM project_dispatch_candidates q
+                LEFT JOIN project_task_links latest ON latest.task_id=q.task_id
+                LEFT JOIN project_development_steps saved ON saved.task_id=q.task_id
+                LEFT JOIN project_context_requests req ON req.task_id=CASE
+                    WHEN q.dev_outcome='CONTEXT' THEN q.task_id
+                    WHEN q.status='FAILED' THEN latest.dev_context_source END
+                LEFT JOIN project_development_positions pos ON pos.dev_review=q.feedback_id AND pos.turn=q.dev_turn
                 WHERE q.owner_id=? AND lower(q.repository)=lower(?) AND q.last_success_at>=?
-                  AND q.status IS NULL AND (NOT ? OR q.stage='ANALYSIS'
+                  AND (q.stage<>'DEVELOPMENT' OR ?)
+                  AND ((q.stage<>'REVIEW' AND q.code_round=0) OR ?)
+                  AND (q.status IS NULL OR (q.stage='REVIEW' AND q.status='SUCCEEDED') OR (
+                      q.stage='DEVELOPMENT' AND ((q.status='FAILED' AND q.dev_outcome IS NULL)
+                          OR (q.status='SUCCEEDED' AND q.dev_outcome='CONTEXT' AND req.task_id IS NOT NULL))
+                      AND NOT EXISTS (SELECT 1 FROM project_task_links l WHERE l.dev_retry_of=q.task_id)
+                      AND (SELECT count(*)=1 AND bool_and(c.workload='BACKGROUND'
+                          AND c.operation='CHAT' AND c.routing_reason IN ('DEVELOPMENT','DEVELOPMENT_BELOW_10_PERCENT')
+                          AND ((c.state='SETTLED' AND q.dev_outcome='CONTEXT')
+                            OR (c.state='SETTLED' AND q.task_id::text=? AND l.dev_retry_of IS NULL
+                                AND q.error_code IN ('LLM_PROTOCOL_ERROR','OUTPUT_LIMIT'))
+                            OR (c.state='SETTLED' AND q.error_code='PATCH_REJECTED' AND l.dev_correction<2)
+                            OR (c.state='UNKNOWN' AND q.task_id::text=? AND c.task_deadline<now() AND t.deadline<now()
+                                AND q.error_code IN ('LLM_UNAVAILABLE','TIMEOUT','DEADLINE_EXCEEDED')
+                                AND NOT EXISTS (SELECT 1 FROM llm_budget_calls prior
+                                    WHERE prior.task_id=l.dev_retry_of AND prior.state='UNKNOWN'))))
+                          FROM llm_budget_calls c JOIN project_task_links l ON l.task_id=c.task_id
+                          JOIN tasks t ON t.id=l.task_id WHERE c.task_id=q.task_id)))
+                  AND (NOT ? OR q.stage IN ('ANALYSIS','DEVELOPMENT')
                       OR (q.stage='PLAN_REVIEW' AND q.author_model<>?)
                       OR (q.stage='PLAN_REVISION' AND q.author_model=?))
                   AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.status='RUNNING'
@@ -115,8 +186,14 @@ class ProjectScheduler {
                         rs.getLong(4), rs.getInt(5), rs.getString(6),
                         "PLAN_REVIEW".equals(rs.getString(6)) ? rs.getObject(7, UUID.class) : null,
                         "PLAN_REVISION".equals(rs.getString(6)) ? rs.getObject(9, UUID.class) : null,
-                        rs.getInt(10), PlanRouting.planPurpose(rs.getString(6), rs.getString(8))),
-                window.owner(), window.repository(), window.freshSince(Instant.now()), skipAstra,
+                        rs.getInt(10), PlanRouting.planPurpose(rs.getString(6), rs.getString(8)), rs.getInt(11),
+                        ("DEVELOPMENT".equals(rs.getString(6)) || "REVIEW".equals(rs.getString(6))) ? rs.getObject(9, UUID.class) : null, rs.getObject(12, UUID.class),
+                        DevelopmentPlan.label(rs),rs.getInt("correction"),rs.getInt("fix"),rs.getObject("unchecked",UUID.class),
+                        rs.getObject("context_source",UUID.class),rs.getInt("context_round"),rs.getInt("code_round"),
+                        "REVIEW".equals(rs.getString(6)) ? rs.getObject("code_step",UUID.class) : null,
+                        "REVIEW".equals(rs.getString(6)) ? rs.getInt("code_part") : 0),
+                window.owner(), window.repository(), window.freshSince(Instant.now()), window.developmentEnabled(), window.codeReviewEnabled(),
+                retryTask, retryUnknownTask, skipAstra,
                 PlanRouting.planningRoute(Purpose.PLAN_REVIEW_SOL, true),
                 PlanRouting.planningRoute(Purpose.PLAN_REVISION_SOL, true)).stream().findFirst().orElse(null);
     }
@@ -129,11 +206,27 @@ class ProjectScheduler {
 
     private void enqueue(boolean skipAstra) {
         Step proposed = next(skipAstra);
-        if (proposed == null) return;
+        if (proposed == null) {
+            if (!skipAstra && window.developmentEnabled() && window.waitReason(Instant.now())==null) {
+                var pending=developer.pendingCoverage();
+                if (pending!=null) {
+                    var verification=developer.verifyCoverage(pending);
+                    tx.executeWithoutResult(status -> {
+                        db.queryForObject("SELECT id FROM github_projects WHERE id=? FOR UPDATE",UUID.class,pending.project());
+                        if (window.waitReason(Instant.now())==null) developer.saveCoverage(pending,verification);
+                    });
+                }
+            }
+            return;
+        }
+        if (proposed.unchecked()!=null) {
+            if (window.waitReason(Instant.now())==null) developer.checkPrevious(proposed.unchecked());
+            return;
+        }
         // No network access or model metadata probes while holding the project lock.
         var decision = admission.check(proposed.purpose());
         if (!decision.ready()) {
-            if (!skipAstra && (proposed.purpose() == Purpose.PLAN_REVIEW_ASTRA ||
+            if (!skipAstra && (proposed.purpose() == Purpose.REVIEW || proposed.purpose() == Purpose.PLAN_REVIEW_ASTRA ||
                     proposed.purpose() == Purpose.PLAN_REVISION_ASTRA)) enqueue(true);
             return;
         }
@@ -150,8 +243,13 @@ class ProjectScheduler {
             String key = "project:" + proposed.project() + ":" + proposed.number() + ":" + proposed.revision()
                     + ":" + proposed.stage() + ":" + proposed.version() + ":" + proposed.round()
                     + (proposed.rework() == 0 ? "" : ":fix:" + proposed.rework());
+            if (proposed.turn() > 0) key += ":dev:" + proposed.turn();
+            if (proposed.codeRound()>0) key += ":code:" + proposed.codeRound();
+            if (proposed.codeStep()!=null) key = "project:review:" + proposed.codeStep() + ":" + proposed.codePart();
+            if (proposed.retryOf() != null) key = "project:dev-retry:" + proposed.retryOf();
             String instruction = switch (proposed.stage()) {
                 case "PLAN_REVISION" -> "Доработай план Issue №";
+                case "DEVELOPMENT", "REVIEW" -> proposed.action() + " · Issue №";
                 case "PLAN_REVIEW" -> "Проверь план Issue №";
                 default -> "Проанализируй требования Issue №";
             };
@@ -159,10 +257,13 @@ class ProjectScheduler {
                     key, window.stepLimit());
             db.update("""
                     INSERT INTO project_task_links(task_id,project_id,number,revision,stage,decision_version,analysis_round,
-                                                   review_of,revision_of,rework_round)
-                    VALUES (?,?,?,?,?,?,?,?,?,?)
+                                                   review_of,revision_of,rework_round,dev_turn,dev_review,dev_retry_of,dev_correction,dev_fix,dev_context_source,
+                                                   code_round,code_step,code_part)
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                     """, job.getId(), proposed.project(), proposed.number(), proposed.revision(), proposed.stage(),
-                    proposed.version(), proposed.round(), proposed.reviewOf(), proposed.revisionOf(), proposed.rework());
+                    proposed.version(), proposed.round(), proposed.reviewOf(), proposed.revisionOf(), proposed.rework(),
+                    proposed.turn(), proposed.verdict(), proposed.retryOf(),proposed.correction(),proposed.fix(),proposed.contextSource(),
+                    proposed.codeRound(),proposed.codeStep(),proposed.codePart());
             db.update("UPDATE tasks SET background_purpose=? WHERE id=?", proposed.purpose().name(), job.getId());
             return true;
         });

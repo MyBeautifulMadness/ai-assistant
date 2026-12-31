@@ -172,6 +172,8 @@ class JdbcTaskService implements TaskService {
                     AND NOT EXISTS (
                         SELECT 1 FROM project_task_links l WHERE l.task_id=t.id AND NOT EXISTS (
                             SELECT 1 FROM project_dispatchable q WHERE q.task_id=t.id AND q.owner_id=t.owner_id
+                            AND (q.stage<>'DEVELOPMENT' OR ?)
+                            AND ((q.stage<>'REVIEW' AND q.code_round=0) OR ?)
                             AND q.owner_id=? AND lower(q.repository)=lower(?) AND q.last_success_at>=?))
                     AND NOT EXISTS (SELECT 1 FROM tasks other WHERE other.conversation_id = t.conversation_id
                         AND other.source = 'BACKGROUND' AND other.status = 'QUEUED'
@@ -190,7 +192,7 @@ class JdbcTaskService implements TaskService {
                 var channel = Channel.valueOf(rs.getString("source"));
                 return new ClaimedTask(new AgentRequest(channel == Channel.BACKGROUND ? context.asBackground() : context,
                         rs.getString("text")), channel);
-            }, allowBackground, schedule.remainingMillis(now), project.owner(), project.repository(),
+            }, allowBackground, schedule.remainingMillis(now), project.developmentEnabled(), project.codeReviewEnabled(), project.owner(), project.repository(),
                     project.freshSince(now), deadlineMillis).stream().findFirst();
     }
 

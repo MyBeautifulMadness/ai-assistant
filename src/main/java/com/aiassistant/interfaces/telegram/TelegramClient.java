@@ -96,6 +96,34 @@ public class TelegramClient {
         }
     }
 
+    public record ChannelPost(String state, String receipt, long delay) {}
+
+    /** A public report can only target a verified channel. No fallback to a user or group. */
+    public ChannelPost postDevlog(String channel,String text) throws InterruptedException {
+        if (!channel.matches("@[A-Za-z][A-Za-z0-9_]{3,31}|-100[0-9]{5,16}") || text.length()>MESSAGE_SIZE)
+            return new ChannelPost("BLOCKED",null,0);
+        boolean sending=false;
+        try {
+            var chat=call("getChat",json.createObjectNode().put("chat_id",channel));
+            long id=chat.path("id").asLong();
+            if (!"channel".equals(chat.path("type").asText()) || id>=0
+                    || !(channel.equals(String.valueOf(id)) || channel.equalsIgnoreCase("@"+chat.path("username").asText())))
+                return new ChannelPost("BLOCKED",null,0);
+            var me=call("getMe",json.createObjectNode());
+            var role=call("getChatMember",json.createObjectNode().put("chat_id",id).put("user_id",me.path("id").asLong()));
+            if (!role.path("can_post_messages").asBoolean()) return new ChannelPost("RETRY",null,300);
+            var args=json.createObjectNode().put("chat_id",id).put("text",text);
+            args.putObject("link_preview_options").put("is_disabled",true);
+            sending=true;
+            long message=call("sendMessage",args).path("message_id").asLong();
+            return message>0 ? new ChannelPost("SENT",String.valueOf(message),0)
+                    : new ChannelPost("UNCERTAIN",null,0);
+        } catch(Failure e) {
+            if (!sending || e.rateLimited()) return new ChannelPost("RETRY",null,Math.max(120,e.retrySeconds()));
+            return new ChannelPost(e.retryable()?"UNCERTAIN":"BLOCKED",null,0);
+        }
+    }
+
     private JsonNode post(long chat, Long messageId, String text) throws Failure, InterruptedException {
         Instant now = Instant.now();
         if (now.isBefore(sendAfter.get())) {

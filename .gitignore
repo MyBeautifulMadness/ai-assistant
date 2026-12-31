@@ -1,6 +1,7 @@
 target/
 /.local-server/
 /project-exports/
+/project-work/
 .idea/
 *.iml
 .vscode/

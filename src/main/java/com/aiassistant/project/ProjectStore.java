@@ -142,13 +142,15 @@ class ProjectStore {
         return db.query("""
                 SELECT a.markdown,a.report,b.content->'criteria',a.sources->'skills',a.sources->'missingSkills',
                        q.stage,q.status,a.author_model,r.reviewer_model,r.report,q.title,a.base_sha,q.rework_round,
-                       job.rereview_of IS NOT NULL AS repeated
+                       job.rereview_of IS NOT NULL AS repeated,
+                       coalesce((SELECT max(c.part_count) FROM project_code_reviews c JOIN project_task_links l
+                           ON l.task_id=c.task_id WHERE l.dev_review=q.feedback_id),1) AS review_parts
                 FROM project_pipeline q JOIN github_projects p ON p.id=q.project_id
                 JOIN project_backlog b USING(project_id,number,revision)
                 JOIN project_analyses a ON a.task_id=q.analysis_id
-                LEFT JOIN project_task_links job ON job.task_id=q.task_id
                 LEFT JOIN project_plan_reviews r ON r.task_id=CASE
-                    WHEN q.stage='PLAN_REVISION' THEN q.feedback_id ELSE q.task_id END
+                    WHEN q.stage IN ('PLAN_REVISION','DEVELOPMENT','REVIEW','DEVELOPMENT_BLOCKED','CODE_REVIEWED','CODE_BLOCKED') THEN q.feedback_id ELSE q.task_id END
+                LEFT JOIN project_task_links job ON job.task_id=coalesce(r.task_id,q.task_id)
                 WHERE p.owner_id=? AND lower(p.repository)=lower(?) AND q.number=?
                   AND q.decision='APPROVED' AND a.markdown IS NOT NULL
                 """, (rs, i) -> {
@@ -156,7 +158,7 @@ class ProjectStore {
                 var report = json.readTree(rs.getString(2));
                 var criteria = json.readTree(rs.getString(3));
                 String graph = AnalysisDocument.diagram(report, criteria);
-                String estimate = DevelopmentEstimate.from(report).describe();
+                String estimate = DevelopmentEstimate.from(report,rs.getInt("review_parts")).describe();
                 String review;
                 if (rs.getString(10) != null) {
                     var result = PlanReview.validate(json.readTree(rs.getString(10)), criteria.size());

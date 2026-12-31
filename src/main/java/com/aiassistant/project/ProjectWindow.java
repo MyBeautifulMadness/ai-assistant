@@ -19,6 +19,7 @@ public final class ProjectWindow {
     private final HostSchedule hours;
     private final Duration freshness;
     private final boolean enabled;
+    private final boolean development, codeReview;
     private final String repository;
     private final UUID owner;
     private final Duration deadline;
@@ -27,7 +28,11 @@ public final class ProjectWindow {
             @Value("${assistant.project.repository:}") String repository,
             @Value("${assistant.project.sync-interval:15m}") Duration syncInterval,
             @Value("${assistant.project.scheduler-enabled:true}") boolean enabled,
+            @Value("${assistant.project.development-enabled:false}") boolean development,
+            @Value("${assistant.project.code-review-enabled:false}") boolean codeReview,
             @Value("${assistant.task.deadline:5m}") Duration deadline) {
+        this.development = development;
+        this.codeReview = codeReview;
         this.hours = hours;
         this.recovery = recovery;
         this.repository = repository.strip();
@@ -40,7 +45,10 @@ public final class ProjectWindow {
     public String repository() { return enabled ? repository : ""; }
     public UUID owner() { return owner; }
     boolean enabled() { return enabled; }
+    public boolean codeReviewEnabled() { return developmentEnabled() && codeReview; }
+    public boolean developmentEnabled() { return enabled && development; }
     Duration stepLimit() { return deadline; }
+    Instant nextStart(Instant now) { return hours.nextStart(now); }
 
     public Timestamp freshSince(Instant now) {
         Instant earliest = now.minus(freshness);

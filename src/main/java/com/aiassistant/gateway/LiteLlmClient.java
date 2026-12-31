@@ -142,7 +142,13 @@ public class LiteLlmClient implements LlmClient {
             case "content_filter" -> FinishReason.CONTENT_FILTER;
             default -> FinishReason.OTHER;
         };
+        if (finish == FinishReason.CONTENT_FILTER || message.hasNonNull("refusal")) {
+            throw failure(ErrorCode.LLM_REJECTED, "Модель отклонила запрос.", false);
+        }
         List<ToolCall> calls = decodeCalls(message.path("tool_calls"));
+        if (finish == FinishReason.LENGTH && calls.isEmpty() && !message.hasNonNull("content")) {
+            throw failure(ErrorCode.OUTPUT_LIMIT, "Шлюз отбросил ответ из-за превышения лимита вывода.", false);
+        }
         if ((finish == FinishReason.TOOL_CALLS) != !calls.isEmpty()
                 || (!calls.isEmpty() && request.getTools().isEmpty())) {
             throw protocolError();
@@ -240,10 +246,17 @@ public class LiteLlmClient implements LlmClient {
             String alias = body.path("model").asText();
             operation.field("workload", context.workload().name());
             if (purpose != null) operation.field("task_purpose", purpose.name());
+            if (purpose == ChatRequest.Purpose.DEVELOPMENT) developmentSeconds(remainingTime(context));
             try (var hold = reserve(alias, body, context, request)) {
                 if (hold.reason() != null) {
                     if (hold.sol()) body.put("model", PlanRouting.SOL_ALIAS);
                     body.put("prompt_cache_key", cacheKey(context, hold.model()));
+                    if (purpose == ChatRequest.Purpose.DEVELOPMENT) {
+                        int seconds = developmentSeconds(remainingTime(context));
+                        body.putObject("extra_body").put("assistant_development_timeout_s", seconds)
+                                .put("assistant_patch_format","development_patch_v2");
+                        operation.field("generation_timeout_s", seconds);
+                    }
                     var identity = json.createObjectNode().put("role", "system").put("content",
                             PlanRouting.identity(hold.sol()));
                     body.withArray("messages").insert(0, identity);
@@ -337,6 +350,13 @@ public class LiteLlmClient implements LlmClient {
         }
     }
 
+    static int developmentSeconds(Duration remaining) {
+        // Keep time for the HTTP response, GitHub base check, Git ref update and DB commit.
+        long seconds = remaining.toSeconds() - 25;
+        if (seconds < 1) throw deadlineExceeded();
+        return (int) Math.min(240, seconds);
+    }
+
     private JsonNode exchange(String path, ObjectNode body, ExecutionContext context, TaskTelemetry.Operation operation,
             BudgetController.Hold hold) {
         Duration remaining = remainingTime(context);
@@ -357,6 +377,9 @@ public class LiteLlmClient implements LlmClient {
             Thread.currentThread().interrupt();
             throw failure(ErrorCode.INTERRUPTED, "LiteLLM request interrupted", false);
         } catch (ExecutionException error) {
+            if (error.getCause() instanceof java.net.http.HttpTimeoutException) {
+                throw failure(ErrorCode.TIMEOUT, "Истекло время ожидания шлюза.", false);
+            }
             remainingTime(context);
             throw failure(ErrorCode.LLM_UNAVAILABLE, "LiteLLM request failed", true);
         } finally {
@@ -420,6 +443,12 @@ public class LiteLlmClient implements LlmClient {
         }
         if (status == 429) {
             return failure(ErrorCode.RATE_LIMITED, "LiteLLM rate limit exceeded", true);
+        }
+        if (status == 408 || status == 504) {
+            return failure(ErrorCode.TIMEOUT, "Истекло время ожидания модели.", false);
+        }
+        if (status == 400 || status == 422) {
+            return failure(ErrorCode.LLM_REJECTED, "Запрос отклонён провайдером.", false);
         }
         return failure(ErrorCode.LLM_UNAVAILABLE, "LiteLLM returned HTTP " + status, status >= 500);
     }

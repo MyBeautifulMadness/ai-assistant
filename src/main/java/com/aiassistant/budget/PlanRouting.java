@@ -32,6 +32,8 @@ public final class PlanRouting {
     public static Purpose planPurpose(String stage, String author) {
         return switch (stage) {
             case "ANALYSIS" -> Purpose.ANALYSIS;
+            case "DEVELOPMENT" -> Purpose.DEVELOPMENT;
+            case "REVIEW" -> Purpose.REVIEW;
             case "PLAN_REVIEW" -> independentReviewer(author);
             case "PLAN_REVISION" -> independentReviewer(author) == Purpose.PLAN_REVIEW_SOL
                     ? Purpose.PLAN_REVISION_ASTRA : Purpose.PLAN_REVISION_SOL;

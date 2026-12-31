@@ -191,6 +191,44 @@ class LiteLlmClientTest {
     }
 
     @Test
+    void reportsDiscardedOverLimitAnswerSeparatelyFromMalformedJson() {
+        reply("/v1/chat/completions", 200, """
+                {"model":"provider-model","choices":[{"finish_reason":"length",
+                  "message":{"role":"assistant","content":null}}],
+                 "usage":{"prompt_tokens":8084,"completion_tokens":5835}}
+                """);
+        var error = assertThrows(ContractException.class,
+                () -> client.chat(textRequest(), context(Instant.now().plusSeconds(5))));
+        assertEquals(ErrorCode.OUTPUT_LIMIT, error.getError().getCode());
+    }
+
+    @Test
+    void limitsDevelopmentByTimeRemainingForCommitAndChecks() {
+        assertEquals(240,LiteLlmClient.developmentSeconds(java.time.Duration.ofSeconds(300)));
+        assertEquals(155,LiteLlmClient.developmentSeconds(java.time.Duration.ofSeconds(180)));
+        assertThrows(ContractException.class, () -> LiteLlmClient.developmentSeconds(java.time.Duration.ofSeconds(25)));
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"502, LLM_UNAVAILABLE","504, TIMEOUT","422, LLM_REJECTED"})
+    void distinguishesGatewayAndProviderFailures(int status,ErrorCode expected) {
+        reply("/v1/chat/completions",status,"{}");
+        var failure=assertThrows(ContractException.class,
+                () -> client.chat(textRequest(),context(Instant.now().plusSeconds(5))));
+        assertEquals(expected,failure.getError().getCode());
+    }
+
+    @Test
+    void refusesToApplyFilteredOutput() {
+        reply("/v1/chat/completions",200,"""
+            {"model":"provider-model","choices":[{"finish_reason":"content_filter",
+              "message":{"role":"assistant","content":"Declined"}}],"usage":{"prompt_tokens":8,"completion_tokens":2}}
+            """);
+        assertEquals(ErrorCode.LLM_REJECTED,assertThrows(ContractException.class,
+                () -> client.chat(textRequest(),context(Instant.now().plusSeconds(5)))).getError().getCode());
+    }
+
+    @Test
     void rejectsMalformedSuccessfulResponse() {
         reply("/v1/chat/completions", 200, "{");
 

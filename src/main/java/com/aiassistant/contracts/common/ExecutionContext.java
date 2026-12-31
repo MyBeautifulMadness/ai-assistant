@@ -70,6 +70,12 @@ public final class ExecutionContext {
         return deadline;
     }
 
+    public ExecutionContext reserveTime(java.time.Duration remaining) {
+        if (remaining.isNegative()) throw new IllegalArgumentException("Invalid time reserve");
+        return new ExecutionContext(ownerId, conversationId, taskId, traceId, workspaceId, cwd,
+                deadline.minus(remaining), workload);
+    }
+
     // Only the internal scheduler can mark work as background. Keep the wire contract unchanged.
     public ExecutionContext asBackground() {
         return new ExecutionContext(ownerId, conversationId, taskId, traceId, workspaceId, cwd, deadline,

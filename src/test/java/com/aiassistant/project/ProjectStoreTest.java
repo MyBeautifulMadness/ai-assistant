@@ -65,11 +65,11 @@ class ProjectStoreTest {
         var hours = new HostSchedule("UTC", "00:00", "00:00", Duration.ZERO);
         when(recovery.backgroundReady(any())).thenReturn(true);
         when(recovery.status()).thenReturn(mock(HostRecovery.Report.class));
-        var window = new ProjectWindow(identity, hours, recovery, REPO, Duration.ofMinutes(15), true, Duration.ofMinutes(5));
-        scheduler = new ProjectScheduler(db, tx, window, identity, tasks, admission, true);
+        var window = new ProjectWindow(identity, hours, recovery, REPO, Duration.ofMinutes(15), true, false, false, Duration.ofMinutes(5));
+        scheduler = new ProjectScheduler(db, tx, window, identity, tasks, admission, mock(ProjectDeveloper.class), true, "", "");
         questions = new ProjectQuestions(db, json, tx, window, "Asia/Tomsk", "18:00", "22:00", true);
-        commands = new ProjectCommands(project, new ProjectControls(db, tx, window, json, tasks), new ProjectProgress(project, scheduler, db),
-                questions, "Asia/Tomsk");
+        commands = new ProjectCommands(project, new ProjectControls(db, tx, window, json, tasks), new ProjectProgress(project, scheduler, db, json),
+                questions, mock(ProjectDevlog.class), mock(ProjectDelivery.class), "Asia/Tomsk");
     }
 
     @AfterEach
@@ -95,6 +95,44 @@ class ProjectStoreTest {
         String preview = commands.cli(owner, cmd);
         assertThat(preview).contains("10 минут");
         return preview.lines().toList().getLast();
+    }
+
+    @Test
+    void devlogCatchesUpAndDoesNotRepeatAnUncertainTelegramPost() throws Exception {
+        when(github.read(REPO)).thenReturn(snapshot(issue(1,"private@example.com")));
+        project.sync(owner);
+        var w=mock(ProjectWindow.class);
+        when(w.repository()).thenReturn(REPO);
+        when(w.enabled()).thenReturn(true);
+        when(w.owner()).thenReturn(owner);
+        var site=mock(DevlogPages.class);
+        var client=mock(com.aiassistant.interfaces.telegram.TelegramClient.class);
+        var beans=new org.springframework.beans.factory.support.DefaultListableBeanFactory();
+        beans.registerSingleton("bot",client);
+        when(client.postDevlog(anyString(),anyString())).thenReturn(
+                new com.aiassistant.interfaces.telegram.TelegramClient.ChannelPost("UNCERTAIN",null,0));
+        when(site.publish(anyString(),any(),anyString())).thenThrow(new java.io.IOException()).thenReturn("a".repeat(40));
+        var service=new ProjectDevlog(db,w,new DevlogReport(db),site,beans.getBeanProvider(
+                com.aiassistant.interfaces.telegram.TelegramClient.class),"Asia/Tomsk","2026-01-01","23:30",true,"@testchannel",true);
+        service.tick(Instant.parse("2026-01-01T16:29:00Z"));
+        verifyNoInteractions(client,site);
+        var morning=Instant.parse("2026-01-02T03:00:00Z");
+        service.tick(morning);
+        assertThat(service.show(owner,REPO,"2026-01-01")).contains("сверка","повтора").doesNotContain("private@example.com");
+        db.update("UPDATE project_devlog_outbox SET next_attempt=now()");
+        service.tick(morning);
+        service.tick(morning);
+        verify(client,times(1)).postDevlog(anyString(),anyString());
+        verify(site,times(2)).publish(eq(REPO),any(),anyString());
+        assertThat(service.show(owner,REPO,"2026-01-01")).contains("gh-pages","01.01.2026");
+        when(site.live(anyString(),any(),anyString())).thenReturn(true);
+        db.update("UPDATE project_devlog_outbox SET next_attempt=now()");
+        service.tick(morning);
+        assertThat(service.show(owner,REPO,"2026-01-01")).contains("https://team.github.io/game/#2026-01-01");
+        verify(client,times(1)).postDevlog(anyString(),anyString());
+        verify(site,times(2)).publish(eq(REPO),any(),anyString());
+        assertThat(db.queryForObject("SELECT count(*) FROM project_devlogs",Integer.class)).isOne();
+        service.stop();
     }
 
     @Test

@@ -22,6 +22,8 @@ class TelegramClientTest {
     private final CopyOnWriteArrayList<JsonNode> requests = new CopyOnWriteArrayList<>();
     private HttpServer server;
     private TelegramClient client;
+    private String chatType="channel";
+    private boolean allowPosts=true;
 
     @BeforeEach
     void start() throws Exception {
@@ -33,7 +35,15 @@ class TelegramClientTest {
                 var error = errors.poll();
                 var body = json.createObjectNode().put("ok", error == null);
                 int status = error == null ? 200 : error.equals("busy") ? 429 : 400;
-                if (error == null) body.putObject("result").put("message_id", 51);
+                if (error == null) {
+                    var result=body.putObject("result");
+                    switch(methods.getLast()) {
+                        case "getChat" -> result.put("type",chatType).put("id",-100123456789L).put("username","testchannel");
+                        case "getMe" -> result.put("id",42).put("is_bot",true);
+                        case "getChatMember" -> result.put("can_post_messages",allowPosts);
+                        default -> result.put("message_id",51);
+                    }
+                }
                 else body.put("error_code", status).put("description", error);
                 byte[] bytes = json.writeValueAsBytes(body);
                 exchange.sendResponseHeaders(status, bytes.length);
@@ -47,6 +57,25 @@ class TelegramClientTest {
     @AfterEach
     void stop() {
         server.stop(0);
+    }
+
+    @Test
+    void channelPublishingRequiresTheConfiguredChannelAndPermission() throws Exception {
+        assertThat(client.postDevlog("42","text").state()).isEqualTo("BLOCKED");
+        assertThat(methods).isEmpty();
+        chatType="supergroup";
+        assertThat(client.postDevlog("@testchannel","text").state()).isEqualTo("BLOCKED");
+        chatType="channel";
+        assertThat(client.postDevlog("@otherchannel","text").state()).isEqualTo("BLOCKED");
+        allowPosts=false;
+        assertThat(client.postDevlog("@testchannel","text").state()).isEqualTo("RETRY");
+        assertThat(methods).doesNotContain("sendMessage");
+        allowPosts=true;
+        var result=client.postDevlog("-100123456789","Дневник");
+        assertThat(result.state()).isEqualTo("SENT");
+        assertThat(result.receipt()).isEqualTo("51");
+        assertThat(methods).containsOnlyOnce("sendMessage");
+        assertThat(requests.getLast().path("chat_id").asLong()).isEqualTo(-100123456789L);
     }
 
     @Test

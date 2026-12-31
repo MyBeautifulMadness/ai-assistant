@@ -198,13 +198,14 @@ class AnalysisDocumentTest {
     @Test
     void forecastUsesThePlanAndBothTariffsWithoutCharging() throws Exception {
         var plan = ready();
-        var estimate = DevelopmentEstimate.from(plan);
+        var estimate = DevelopmentEstimate.from(plan,1);
         assertThat(estimate.minSol()).isEqualTo(2);
-        assertThat(estimate.maxSol()).isEqualTo(5);
+        assertThat(estimate.maxSol()).isEqualTo(6);
         assertThat(estimate.low()).isEqualByComparingTo("0.132");
-        assertThat(estimate.high()).isEqualByComparingTo("0.637");
-        plan.withArray("risks").add("Проверить клиент");
-        assertThat(DevelopmentEstimate.from(plan).high()).isGreaterThan(estimate.high());
+        assertThat(estimate.high()).isEqualByComparingTo("1.284");
+        assertThat(DevelopmentEstimate.from(plan,4).high()).isGreaterThan(estimate.high());
+        plan.withArray("steps").add("Проверить клиент");
+        assertThat(DevelopmentEstimate.from(plan,1).high()).isGreaterThan(estimate.high());
     }
 
     @Test

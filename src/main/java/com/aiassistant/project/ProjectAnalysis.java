@@ -71,9 +71,11 @@ public class ProjectAnalysis {
     private final ProjectSources sources;
     private final ObjectMapper json;
     private final TaskService tasks;
+    private final ProjectDeveloper developer;
+    private final ProjectCodeReviewer reviewer;
 
     ProjectAnalysis(JdbcTemplate db, ProjectAdmission admission, ProjectWindow window, LlmClient llm,
-            ProjectSources sources, ObjectMapper json, TaskService tasks,
+            ProjectSources sources, ObjectMapper json, TaskService tasks, ProjectDeveloper developer, ProjectCodeReviewer reviewer,
             @Value("${assistant.llm.chat-model}") String model,
             @Value("${assistant.llm.window-tokens}") int tokens,
             @Value("${assistant.project.analysis-output-tokens:3072}") int output) {
@@ -84,21 +86,32 @@ public class ProjectAnalysis {
         this.sources = sources;
         this.json = json;
         this.tasks = tasks;
+        this.developer = developer;
+        this.reviewer = reviewer;
         this.model = model;
         this.output = output;
         this.inputLimit = tokens - output;
     }
 
-    public record Outcome(AgentResult result, JsonNode sources, AnalysisDocument document, PlanReview review) {}
+    public record Outcome(AgentResult result, JsonNode sources, AnalysisDocument document, PlanReview review,
+                          ProjectDeveloper.Result development, ProjectCodeReviewer.Result codeReview) {}
 
     public Optional<Outcome> runIfLinked(ExecutionContext context) {
         boolean manual = context.workload() == ExecutionContext.Workload.OWNER;
         UUID task = context.getTaskId();
-        boolean linked = Boolean.TRUE.equals(db.queryForObject("""
-                SELECT EXISTS (SELECT 1 FROM project_task_links WHERE task_id=?)
-                    OR EXISTS (SELECT 1 FROM conversations WHERE id=? AND project_id IS NOT NULL)
-                """, Boolean.class, task, context.getConversationId()));
-        if (!linked) return Optional.empty();
+        String linked = db.queryForObject("""
+                SELECT coalesce((SELECT stage FROM project_task_links WHERE task_id=?),
+                    (SELECT 'UNLINKED' FROM conversations WHERE id=? AND project_id IS NOT NULL))
+                """, String.class, task, context.getConversationId());
+        if (linked == null) return Optional.empty();
+        if ("REVIEW".equals(linked)) {
+            var report = reviewer.run(context);
+            return Optional.of(new Outcome(report.answer(), null, null, null, null, report));
+        }
+        if ("DEVELOPMENT".equals(linked)) {
+            var change = developer.run(context);
+            return Optional.of(new Outcome(change.answer(), null, null, null, change, null));
+        }
         var rows = db.query("""
                 SELECT q.number,q.revision,q.analysis_round,p.github_id,b.content::text,
                    (SELECT a.sources::text FROM project_task_links l JOIN project_analyses a ON a.task_id=l.task_id
@@ -175,11 +188,11 @@ public class ProjectAnalysis {
         }
         if (input.has("plan") && !input.has("feedback")) {
             var review = PlanReview.parse(json, message.getContent(), input.at("/issue/criteria"));
-            return Optional.of(new Outcome(new AgentResult(review.summary(), 1), null, null, review));
+            return Optional.of(new Outcome(new AgentResult(review.summary(), 1), null, null, review, null, null));
         }
         var doc = input.has("feedback") ? PlanRevision.apply(json, message.getContent(), input)
                 : AnalysisDocument.parse(json, message.getContent(), input);
-        return Optional.of(new Outcome(new AgentResult(doc.summary(), 1), input.path("sources"), doc, null));
+        return Optional.of(new Outcome(new AgentResult(doc.summary(), 1), input.path("sources"), doc, null, null, null));
     }
 
     static List<Message> messages(JsonNode input) {
@@ -216,6 +229,16 @@ public class ProjectAnalysis {
         String route = db.queryForObject("""
                 SELECT model FROM llm_budget_calls WHERE task_id=? AND state='SETTLED' AND operation='CHAT'
                 """, String.class, task);
+        if (outcome.codeReview() != null) {
+            if (reviewer.save(task, outcome.codeReview(), route)) tasks.succeed(task, outcome.result());
+            else tasks.fail(task, new ErrorInfo(ErrorCode.CONFLICT, "Версия кода или разрешение изменились.", false));
+            return;
+        }
+        if (outcome.development() != null) {
+            if (developer.save(task, outcome.development(), route)) tasks.succeed(task, outcome.result());
+            else tasks.fail(task, new ErrorInfo(ErrorCode.CONFLICT, "Разрешение проекта изменилось.", false));
+            return;
+        }
         tasks.succeed(task, outcome.result());
         if (outcome.review() != null) {
             var review = outcome.review();
@@ -269,7 +292,7 @@ public class ProjectAnalysis {
         }
     }
 
-    private static ContractException postponed() {
+    static ContractException postponed() {
         return new ContractException(new ErrorInfo(ErrorCode.RATE_LIMITED, "Шаг проекта отложен.", true));
     }
 }

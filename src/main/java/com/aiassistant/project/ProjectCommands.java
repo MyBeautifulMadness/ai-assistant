@@ -20,6 +20,7 @@ public class ProjectCommands {
     public static final String HELP = """
             Проект
             /project — состояние, синхронизация и решения
+            /devlog [дата] — дневник проекта и публикации, например /devlog 2026-12-30
             /progress [номер] — планировщик, препятствия и разбор
             /questions [номер задачи] — вопросы владельцу
             /answer 7 ответ — вариант или свой текст для вопроса №7
@@ -29,6 +30,9 @@ public class ProjectCommands {
             /revise 4 2 — адресно исправить К2 задачи №4 после двух попыток, с подтверждением
             /review 4 [страница] — независимое ревью плана
             /rereview 4 — повторное ревью без правки плана, с подтверждением
+            /pr 4 — публикация, CI, покрытие и решение по слиянию
+            /codereview 4 [страница] — результаты ревью кода Astra
+            /changes 4 — локальные коммиты и проверки разработчика
             /estimate 4 — прогноз затрат на разработку
             /backlog [страница] — задачи GitHub
             /issue 4 — карточка и критерии
@@ -38,7 +42,7 @@ public class ProjectCommands {
             /pause и /resume — приостановить или разрешить новые шаги проекта""";
     private static final Set<String> COMMANDS = Set.of("/project", "/backlog", "/issue", "/approve",
             "/reject", "/sync", "/pause", "/resume", "/progress", "/analysis", "/diagram", "/review", "/rereview",
-            "/estimate", "/revise", "/questions", "/answer");
+            "/estimate", "/revise", "/questions", "/answer", "/changes", "/codereview", "/pr", "/devlog");
     private static final Pattern RANGE = Pattern.compile("([1-9][0-9]{0,9})(?:-([1-9][0-9]{0,9}))?(?:\\s+([0-9]{6}))?");
     private static final int PAGE_SIZE = 12;
     private static final int MAX_BATCH = 20;
@@ -46,10 +50,14 @@ public class ProjectCommands {
     private final ProjectControls controls;
     private final ProjectProgress progress;
     private final ProjectQuestions questions;
+    private final ProjectDevlog devlog;
+    private final ProjectDelivery delivery;
     private final DateTimeFormatter time;
 
     ProjectCommands(ProjectService project, ProjectControls controls, ProjectProgress progress, ProjectQuestions questions,
-            @Value("${assistant.budget.zone}") String zone) {
+            ProjectDevlog devlog, ProjectDelivery delivery, @Value("${assistant.budget.zone}") String zone) {
+        this.devlog=devlog;
+        this.delivery=delivery;
         this.progress = progress;
         this.questions = questions;
         this.project = project;
@@ -79,10 +87,13 @@ public class ProjectCommands {
             var request = new ProjectControls.Request(owner, project.check(owner), update);
             return switch (cmd) {
                 case "/backlog" -> backlog(owner, arg);
+                case "/pr" -> delivery.show(owner,request.repository(),positive(arg));
+                case "/devlog" -> devlog.show(owner,request.repository(),arg);
                 case "/progress" -> progress.show(owner, arg.isBlank() ? null : positive(arg), time);
                 case "/questions" -> questions.list(request, arg.isBlank() ? null : positive(arg));
+                case "/changes" -> progress.changes(owner, positive(arg));
                 case "/answer" -> questions.answer(request, arg);
-                case "/analysis", "/diagram", "/review", "/estimate" -> artifact(owner, cmd, arg);
+                case "/analysis", "/diagram", "/review", "/codereview", "/estimate" -> artifact(owner, cmd, arg);
                 case "/revise" -> revise(request, arg);
                 case "/rereview" -> {
                     var args = arg.split("\\s+");
@@ -133,8 +144,9 @@ public class ProjectCommands {
         String[] parts = arg.split("\\s+", 2);
         int number = positive(parts[0]);
         int page = parts.length == 1 ? 1 : positive(parts[1]);
-        var files = project.artifacts(owner, number);
-        String text = files == null ? null : switch (cmd) {
+        boolean code = "/codereview".equals(cmd);
+        var files = code ? null : project.artifacts(owner, number);
+        String text = code ? progress.codeReview(owner,number) : files == null ? null : switch (cmd) {
             case "/review" -> files.review();
             case "/estimate" -> files.estimate();
             case "/diagram" -> files.diagram();

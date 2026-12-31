@@ -121,6 +121,11 @@ public final class AssistantCli implements Callable<Integer> {
         return projectCommand("/backlog", args);
     }
 
+    @Command(name = "devlog", description = "Show the daily project log and publication status.")
+    int devlog(@Parameters(arity = "0..1", paramLabel = "YYYY-MM-DD") String[] args) throws IOException, InterruptedException {
+        return projectCommand("/devlog", args);
+    }
+
     @Command(name = "progress", description = "Show the scheduler or one issue's analysis.")
     int progress(@Parameters(arity = "0..1", paramLabel = "NUMBER") String[] args) throws IOException, InterruptedException {
         return projectCommand("/progress", args);
@@ -159,6 +164,21 @@ public final class AssistantCli implements Callable<Integer> {
     @Command(name = "rereview", description = "Preview or confirm one independent review of the unchanged plan.")
     int rereview(@Parameters(arity = "1..2", paramLabel = "ISSUE [CODE]") String[] args) throws IOException, InterruptedException {
         return projectCommand("/rereview", args);
+    }
+
+    @Command(name = "pr", description = "Show the pull request and its quality gate.")
+    int pr(@Parameters(arity = "1") String number) throws IOException, InterruptedException {
+        return projectCommand("/pr", new String[]{number});
+    }
+
+    @Command(name = "codereview", description = "Read code review results and evidence for a game issue.")
+    int codereview(@Parameters(arity = "1..2") String[] args) throws IOException, InterruptedException {
+        return projectCommand("/codereview", args);
+    }
+
+    @Command(name = "changes", description = "Read local development commits and checks.")
+    int changes(@Parameters(arity = "1") String number) throws IOException, InterruptedException {
+        return projectCommand("/changes", new String[]{number});
     }
 
     @Command(name = "review", description = "Read the independent plan review.")

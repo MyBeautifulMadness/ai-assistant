@@ -3,4 +3,6 @@ target
 .git
 .env*
 workspace
+project-work
+project-exports
 .idea
