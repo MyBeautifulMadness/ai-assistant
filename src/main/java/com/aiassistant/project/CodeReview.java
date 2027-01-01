@@ -127,7 +127,7 @@ final class CodeReview {
     }
 
     private boolean fits(List<Message> messages) {
-        return json.valueToTree(messages).toString().getBytes(StandardCharsets.UTF_8).length<=DevelopmentContext.MAX_BYTES
+        return json.valueToTree(messages).toString().getBytes(StandardCharsets.UTF_8).length<=63_000
                 && ChatTokens.framing(true)+messages.stream().mapToInt(ChatTokens::message).sum()+OUTPUT+128<=window;
     }
 

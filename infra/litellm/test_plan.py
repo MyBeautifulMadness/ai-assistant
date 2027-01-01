@@ -215,6 +215,25 @@ class SocketTest(unittest.IsolatedAsyncioTestCase):
     async def call(self):
         return await self.provider.acompletion(auth.SOL, self.messages, dict(prompt_cache_key=self.scope))
 
+    async def test_larger_byte_limit_is_scoped_to_development_on_both_transports(self):
+        messages = [dict(role="user", content="я" * 60_000)]
+        for model in (auth.SOL, auth.ASTRA):
+            with self.assertRaises(litellm.APIError):
+                bridge.request_body(messages, [], model)
+        patch = "development_patch_v2"
+        body = bridge.request_body(messages, [], auth.SOL, patch=patch)
+        ws = FakeSocket(ws_answer())
+        await bridge.websocket_completion((ws, False), body, self.scope, 50)
+        self.assertEqual(len(ws.requests), 1)
+        with self.assertRaises(litellm.APIError):
+            bridge.request_body([dict(role="user", content="я" * 65_536)], [], auth.SOL, patch=patch)
+        # A valid HTTP body can exceed the limit after adding the socket envelope.
+        used = len(json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+        body["input"][0]["content"] += "a" * (131_072 - used)
+        with self.assertRaises(litellm.APIError):
+            await bridge.websocket_completion((ws, False), body, self.scope, 50)
+        self.assertEqual(len(ws.requests), 1)
+
     async def test_patch_schema_from_litellm_is_fixed_and_scoped_to_one_development_call(self):
         ws = self.connect.return_value = FakeSocket(ws_answer(), ws_answer())
         litellm.custom_provider_map = [{"provider":"chatgpt_plan","custom_handler":self.provider}]

@@ -15,7 +15,56 @@ import static org.assertj.core.api.Assertions.*;
 class DevelopmentContextTest {
     private final ObjectMapper json=new ObjectMapper();
     private final DevelopmentPlan.Scope scope=new DevelopmentPlan.Scope(List.of(),List.of(),1,1600);
-    private final DevelopmentContext builder=new DevelopmentContext(json,"system",32768);
+    // Keep regression coverage for pressure and slicing at the original, configurable ceiling.
+    private final DevelopmentContext builder=new DevelopmentContext(json,"system",32768,63_000);
+
+    @Test
+    void largeDeveloperRequestStillReservesOutputAndKeepsAllDiagnosticFilesAcrossRounds() throws Exception {
+        var large=new DevelopmentContext(json,"system",32768);
+        String client="game/Client/Main.cs", rules="game/Rules/RulesInfo.cs", script="scripts/collect-coverage.py";
+        var tree=new java.util.TreeMap<String,String>();
+        tree.put(client,"x".repeat(2602));
+        tree.put(rules,"z".repeat(550));
+        tree.put(script,"a".repeat(7195));
+        for (int i=1;i<=7;i++) tree.put("tests/doc"+i+".md","x".repeat(18000));
+        var input=json.createObjectNode().put("diagnostics","COVERAGE: 11/51 < 70%. Uncovered: "+client+":18,19; "+rules+":3")
+                .put("step","Проверь покрытие").put("approvedStep","Подготовь допуск");
+        var paths=tree.keySet().stream().filter(p -> !p.startsWith("game/")).toList();
+        for (var req:List.of(Request.NONE,new Request(1,paths.subList(0,4)),
+                new Request(2,paths,DevelopmentContext.Reading.NONE.focus(script)))) {
+            var prompt=large.pack(input,tree,scope,List.of(),req);
+            var report=prompt.report();
+            assertThat(report.maxBytes()).isEqualTo(126000);
+            assertThat(report.pinned()).containsExactly(client,rules);
+            assertThat(report.visible()).contains(client,rules,script);
+            assertThat(report.tokens()).isLessThanOrEqualTo(32768-6144);
+            assertThat(report.bytes()).isBetween(65537,126000);
+            var msg=json.readTree(prompt.messages().getLast().getContent());
+            assertThat(msg.path("files").path(client).asText()).isEqualTo(tree.get(client));
+            if(req.round()==2) {
+                assertThat(report.pressure().slices()).isNotEmpty().doesNotContainKeys(client,rules,script);
+                assertThat(report.focus()).isEqualTo(script);
+            }
+        }
+        assertThatThrownBy(() -> new DevelopmentContext(json,"system",32768,126001))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void separatesBrokenCollectorFromMissingTestCoverageAndRejectsImpossiblePins() {
+        String client="game/Client/Main.cs", test="tests/Client/check_scene.gd", script="scripts/collect-coverage.py";
+        var tree=Map.of(client,"x".repeat(64000),test,"x",script,"x","game/Client/Main.cs.uid","uid");
+        var broken=DevelopmentContext.rank(tree,scope,"coverage: scripts/collect-coverage.py exit 1",List.of());
+        var missed=DevelopmentContext.rank(tree,scope,"coverage: 11/51 uncovered: game/client/main.cs:18",List.of());
+        assertThat(broken.get(script)).isGreaterThan(broken.get(test));
+        assertThat(missed.get(client)).isGreaterThan(missed.get(test));
+        assertThat(missed.get(test)).isGreaterThan(missed.get(script));
+        assertThat(DevelopmentContext.diagnosticPaths("../"+client+" .env "+client+".uid",tree))
+                .containsExactly(client+".uid");
+        var input=json.createObjectNode().put("diagnostics","Uncovered: "+client+":18");
+        assertThatThrownBy(() -> builder.pack(input,tree,scope,List.of(),Request.NONE))
+                .isInstanceOf(DevelopmentContext.Overflow.class);
+    }
 
     @Test
     void realCoverageFailureTakesPriorityOverAdmissionWorkflowAndRecentDocs() {
@@ -193,7 +242,8 @@ class DevelopmentContextTest {
         var explicit=new Request(2,List.of("tests/report.md",script),DevelopmentContext.Reading.NONE.focus(script));
         var second=builder.pack(source,tree,scope,List.of(),explicit).report();
         assertThat(second.focus()).isEqualTo(script);
-        assertThat(second.visible()).contains(script).doesNotContain(client);
+        assertThat(second.visible()).contains(script,client);
+        assertThat(second.pressure().slices()).containsKey("tests/report.md");
     }
 
     @Test
@@ -240,7 +290,7 @@ class DevelopmentContextTest {
 
     @Test
     void unreachableHintDoesNotBlockExplicitSources() {
-        var input=json.createObjectNode().put("diagnostics","game/Huge.cs");
+        var input=json.createObjectNode().put("step","game/Huge.cs");
         var result=builder.pack(input,Map.of("game/Huge.cs","x".repeat(64000),"tests/b.md","data"),
                 scope,List.of(),new Request(1,List.of("tests/b.md")));
         assertThat(result.report().visible()).containsExactly("tests/b.md");

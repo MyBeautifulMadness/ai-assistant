@@ -79,7 +79,7 @@ class CodeReviewTest {
         var copy=new StringBuilder();
         for (var part : batch.parts()) {
             assertThat(JSON.valueToTree(part.messages()).toString().getBytes(StandardCharsets.UTF_8).length)
-                    .isLessThanOrEqualTo(DevelopmentContext.MAX_BYTES);
+                    .isLessThanOrEqualTo(63_000);
             for (var f : part.files()) if (f.side().equals("new")) {
                 assertThat(f.start()).isEqualTo(1+(int)copy.toString().lines().count());
                 copy.append(f.text());

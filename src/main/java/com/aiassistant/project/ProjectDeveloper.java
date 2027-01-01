@@ -47,6 +47,10 @@ class ProjectDeveloper {
             Для правки укажи один путь с префиксом edit: (например "edit:scripts/tool.py"). Он входит в лимит 4.
             Так можно запросить целый файл вместо фрагмента или сохранить его при запросе других файлов.
             Если есть editFile, он доступен целиком для правки. Не меняй файлы без необходимости.
+            Если после дополнений отсутствует необходимый файл из paths, верни
+            {"summary":"","files":[],"blocked":"MISSING_FILE точный/путь","requestedFiles":[]}.
+            Сервер проверит, был ли файл виден раньше. При contextRound=2 сначала используй уже полученные данные.
+            Для любых решений владельца используй обычную причину остановки без этого префикса.
             Запрашивай только нужные файлы. Нужен новый путь или продолжение фрагмента readOnly с end < total.
             readOnly содержит фрагменты только для чтения. Для следующей части повтори путь в requestedFiles.
             Только в таком запросе можно сохранить выводы из фрагментов в summary (одна строка до 600 символов,
@@ -85,7 +89,8 @@ class ProjectDeveloper {
     ProjectDeveloper(JdbcTemplate db, ProjectAdmission admission, ProjectWindow window, DevelopmentGit git,
                      DevelopmentSandbox sandbox, GitHubIssues github, ObjectMapper json, LlmClient llm,
                      @Value("${assistant.llm.chat-model}") String model,
-                     @Value("${assistant.llm.window-tokens}") int tokens) {
+                     @Value("${assistant.llm.window-tokens}") int tokens,
+                     @Value("${assistant.project.development-request-bytes:126000}") int maxBytes) {
         this.db=db;
         this.admission=admission;
         this.window=window;
@@ -96,13 +101,13 @@ class ProjectDeveloper {
         this.llm=llm;
         this.model=model;
         windowTokens=tokens;
-        contextBuilder=new DevelopmentContext(json,SYSTEM,tokens);
+        contextBuilder=new DevelopmentContext(json,SYSTEM,tokens,maxBytes);
     }
 
     private record Work(DevelopmentGit.Target target, long githubId, int turn, JsonNode issue, JsonNode plan,
                         JsonNode sources, JsonNode review, String checks, JsonNode answers, List<DevelopmentPlan.Part> parts,
                         boolean retry, int correction, String feedback, int fix,
-                        DevelopmentContext.Request request, List<String> recent) {}
+                        DevelopmentContext.Request request, List<String> recent,int codeRound) {}
     record Result(DevelopmentGit.Target target, String commit, String outcome, String summary, List<String> files,
                   String checks, List<DevelopmentPlan.Part> newPlan, Boolean intermediatePassed, String image,
                   DevelopmentContext.Report report, DevelopmentContext.Request request) {
@@ -134,7 +139,7 @@ class ProjectDeveloper {
                               WHERE h.dev_review=l.dev_review AND d.files<>'[]'::jsonb
                               ORDER BY d.created_at DESC LIMIT 3) recent
                         CROSS JOIN LATERAL jsonb_array_elements_text(recent.files) AS paths(path)) AS recent,
-                       req.reading::text
+                       req.reading::text,req.origin='RECOVERY',l.code_round
                 FROM %s q JOIN project_task_links l ON l.task_id=q.task_id
                 JOIN github_projects p ON p.id=q.project_id
                 JOIN project_issue_versions b ON b.project_id=q.project_id AND b.number=q.number AND b.revision=q.revision
@@ -182,7 +187,8 @@ class ProjectDeveloper {
                         rs.getBoolean(16),rs.getInt(17),rs.getString(18),rs.getInt(19),
                         new DevelopmentContext.Request(rs.getInt(20),strings(rs.getString(21)),
                                 rs.getString(23)==null ? DevelopmentContext.Reading.NONE :
-                                json.convertValue(array(rs.getString(23)),DevelopmentContext.Reading.class)),strings(rs.getString(22))),
+                                json.convertValue(array(rs.getString(23)),DevelopmentContext.Reading.class),
+                                rs.getBoolean(24)),strings(rs.getString(22)),rs.getInt(25)),
                 preview ? "DEVELOPMENT_BLOCKED" : "DEVELOPMENT", preview ? "SUCCEEDED" : "RUNNING",
                 task, owner, conversation, window.repository(),
                 window.freshSince(Instant.now()));
@@ -199,12 +205,13 @@ class ProjectDeveloper {
     Preview preview(UUID task,UUID owner,UUID conversation,String commit,String path) {
         var work=loadWork(task,owner,conversation,true);
         var prior=work.request();
-        if (!commit.equals(work.target().parent()) || !prior.paths().contains(path) || prior.round()<1)
+        if (!commit.equals(work.target().parent()) || !DevelopmentPatch.writable(path))
             throw DevelopmentGit.conflict();
-        var next=new DevelopmentContext.Request(prior.round(),prior.paths(),prior.reading().focus(path));
+        var next=prior.refocus(path,false);
         git.requireTip(work.target());
         try {
             var files=git.load(work.target(),window.repository());
+            if (!files.containsKey(path)) throw DevelopmentGit.conflict();
             return new Preview(next,messages(work,files,next).report());
         } catch (IOException | GitAPIException ex) {
             throw DevelopmentGit.conflict();
@@ -245,6 +252,8 @@ class ProjectDeveloper {
             var extra=selection.paths();
             data.remove("requestedFiles");
             if (!extra.isEmpty()) {
+                if (work.request().recovery())
+                    return stop(work,report,"После восстановления требуются дополнительные файлы. Нужен разбор владельца.");
                 var next=DevelopmentContext.advance(work.request(),selection,report,data.path("summary").asText());
                 if (next!=null) {
                     try {
@@ -259,11 +268,19 @@ class ProjectDeveloper {
                             List.of(),"Ожидает дополнения контекста",null,null,null,report,next);
                 }
                 boolean exhausted=work.request().round()>=DevelopmentContext.MAX_ROUNDS;
+                if (exhausted && extra.size()==1) {
+                    var recovered=recover(work,files,report,extra.getFirst());
+                    if (recovered!=null) return recovered;
+                }
                 return stop(work,report.refused(DevelopmentContext.denied(exhausted,extra,files)),exhausted
                         ? "Исчерпаны оба дополнения контекста." : "Новых файлов или непрочитанных фрагментов нет.");
             }
             String reason = DevelopmentPatch.blocked(data);
             if (reason!=null) {
+                if (reason.startsWith("MISSING_FILE ")) {
+                    var recovered=recover(work,files,report,reason.substring("MISSING_FILE ".length()));
+                    if (recovered!=null) return recovered;
+                }
                 return stop(work,report,reason);
             }
             var patch = DevelopmentPatch.validate(data,files,report.visible());
@@ -387,6 +404,37 @@ class ProjectDeveloper {
         return retry ? DevelopmentPlan.refine(decode(plan).path("steps"),frozen,turn) : frozen;
     }
 
+    // Neither free-form prose nor a file name alone authorises a retry. Require a recorded
+    // full read during this exact operation, on this commit, and no earlier recovery.
+    boolean canRecover(DevelopmentGit.Target target,int turn,int fix,int codeRound,String path) {
+        return Boolean.TRUE.equals(db.queryForObject("""
+                SELECT bool_or(jsonb_exists(s.context_info->'visible',?))
+                       AND count(*) FILTER (WHERE req.origin='RECOVERY')=0
+                FROM project_task_links l JOIN project_development_steps s ON s.task_id=l.task_id
+                JOIN tasks t ON t.id=l.task_id AND t.status='SUCCEEDED'
+                LEFT JOIN project_context_requests req ON req.task_id=l.task_id
+                WHERE l.dev_review=? AND l.dev_turn=? AND l.dev_fix=? AND l.code_round=?
+                  AND s.commit_sha=? AND s.outcome='BLOCKED' AND s.files='[]'::jsonb
+                """,Boolean.class,path,target.review(),turn,fix,codeRound,target.parent()));
+    }
+
+    private Result recover(Work work,Map<String,String> files,DevelopmentContext.Report report,String path) {
+        var prior=work.request();
+        if (prior.round()==0 || prior.recovery() || !DevelopmentPatch.writable(path)
+                || !files.containsKey(path) || report.visible().contains(path)
+                || !canRecover(work.target(),work.turn(),work.fix(),work.codeRound(),path)) return null;
+        var next=prior.refocus(path,true);
+        try {
+            var prepared=messages(work,files,next).report();
+            if (!prepared.visible().contains(path))
+                return stop(work,report.refused(prepared.pressure()),"Для восстановления не помещается целиком · "+path);
+        } catch (DevelopmentContext.Overflow e) {
+            return stop(work,report.refused(e.pressure),"Недостаточно места для восстановления · "+path);
+        }
+        return new Result(work.target(),work.target().parent(),"BLOCKED","Восстановление контекста · "+path,
+                List.of(),"Ожидает одного повтора в пределах бюджета",null,null,null,report,next);
+    }
+
     private Result stop(Work work,DevelopmentContext.Report report,String reason) {
         return new Result(work.target(),work.target().parent(),"BLOCKED",reason,List.of(),
                 "Нужно решение владельца",null,null,null,report,null);
@@ -500,8 +548,9 @@ class ProjectDeveloper {
                 json.valueToTree(result.report()).toString(),result.image()==null ? 0 : 4);
         if (result.request()!=null) db.update("""
                 INSERT INTO project_context_requests(task_id,round_no,paths,origin,reading)
-                VALUES (?,?,?::jsonb,'MODEL',?::jsonb)
+                VALUES (?,?,?::jsonb,?,?::jsonb)
                 """,task,result.request().round(),json.valueToTree(result.request().paths()).toString(),
+                result.request().recovery() ? "RECOVERY" : "MODEL",
                 json.valueToTree(result.request().reading()).toString());
         if (!result.files().isEmpty()) git.advance(result.target(),result.commit());
         return true;

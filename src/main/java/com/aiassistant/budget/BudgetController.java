@@ -191,7 +191,8 @@ public class BudgetController {
     }
 
     public Hold reservePlan(ExecutionContext context, Purpose purpose, int requestBytes, int outputLimit, int inputForecast) {
-        if (requestBytes <= 0 || requestBytes > 65536 || outputLimit <= 0 || inputForecast <= 0) {
+        int maxBytes = purpose == Purpose.DEVELOPMENT ? 131_072 : 65_536;
+        if (requestBytes <= 0 || requestBytes > maxBytes || outputLimit <= 0 || inputForecast <= 0) {
             throw new ContractException(new ErrorInfo(ErrorCode.CONTEXT_OVERFLOW,
                     "Запрос превышает лимит текстового маршрута подписки.", false));
         }

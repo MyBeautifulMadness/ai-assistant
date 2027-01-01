@@ -88,7 +88,7 @@ class ProjectControls {
 
     String refocus(Request request,int number,String path,Integer code) {
         if (!window.developmentEnabled()) return "Автономная разработка отключена · /project.";
-        if (!DevelopmentPatch.writable(path)) return "Нужен точный путь из раздела «Только чтение» · /changes "+number;
+        if (!DevelopmentPatch.writable(path)) return "Нужен точный путь к разрешённому файлу текущего коммита · /changes "+number;
         return tx.execute(status -> {
             var project=lock(request);
             if (project.paused()) return "Проект на паузе · /resume.";
@@ -99,21 +99,21 @@ class ProjectControls {
                     JOIN project_development_steps s ON s.task_id=q.task_id
                     JOIN tasks t ON t.id=q.task_id
                     JOIN project_task_links l ON l.task_id=q.task_id
-                    JOIN project_context_requests prior ON prior.task_id=l.dev_context_source
+                    LEFT JOIN project_context_requests prior ON prior.task_id=l.dev_context_source
                     WHERE q.project_id=? AND q.number=? AND p.last_success_at>=?
                       AND q.stage='DEVELOPMENT_BLOCKED' AND q.status='SUCCEEDED' AND q.dev_outcome='BLOCKED'
                       AND q.decision='APPROVED' AND q.issue_state='open' AND cardinality(q.blockers)=0
                       AND s.files='[]'::jsonb AND s.commit_sha=q.dev_commit
-                      AND jsonb_exists(s.context_info->'pressure'->'slices',?)
-                      AND jsonb_exists(prior.paths,?) AND prior.round_no=(s.context_info->>'round')::int
+                      AND NOT jsonb_exists(s.context_info->'visible',?)
+                      AND coalesce(prior.round_no,0)=(s.context_info->>'round')::int
                       AND NOT EXISTS (SELECT 1 FROM project_context_requests WHERE task_id=q.task_id)
                       AND NOT EXISTS (SELECT 1 FROM project_task_links WHERE dev_retry_of=q.task_id)
                       AND (SELECT count(*)=1 AND bool_and(state='SETTLED' AND workload='BACKGROUND'
                            AND operation='CHAT' AND routing_reason IN ('DEVELOPMENT','DEVELOPMENT_BELOW_10_PERCENT'))
                            FROM llm_budget_calls WHERE task_id=q.task_id)
                     """,(rs,i) -> new Stopped(rs.getObject(1,UUID.class),rs.getObject(2,UUID.class),rs.getString(3)),
-                    project.id(),number,window.freshSince(Instant.now()),path,path);
-            if (rows.size()!=1) return "Нет остановки с таким фрагментом для продолжения · /changes "+number;
+                    project.id(),number,window.freshSince(Instant.now()),path);
+            if (rows.size()!=1) return "Нет остановки для продолжения или файл уже передан целиком · /changes "+number;
             var step=rows.getFirst();
             ProjectDeveloper.Preview preview;
             try {
@@ -121,7 +121,7 @@ class ProjectControls {
             } catch (DevelopmentContext.Overflow ex) {
                 return "Обязательные данные не помещаются. Повтор не запущен.";
             } catch (ContractException ex) {
-                return "Не удалось подтвердить снимок проекта. Проверьте /project и /changes "+number;
+                return "Не удалось подтвердить снимок или путь в текущем коммите. Проверьте /project и /changes "+number;
             }
             var report=preview.report();
             if (!report.visible().contains(path)) return "Файл не помещается целиком. Повтор не запущен.";

@@ -602,9 +602,11 @@ class BudgetControllerTest {
         assertThatThrownBy(() -> controller.reservePlan(owner.asBackground(), Purpose.DEVELOPMENT, 300, 10))
                 .isInstanceOfSatisfying(ContractException.class,
                         ex -> assertThat(ex.getError().getCode()).isEqualTo(ErrorCode.RATE_LIMITED));
-        assertThatThrownBy(() -> controller.reservePlan(owner, Purpose.DEVELOPMENT, 65537, 10))
+        assertThatThrownBy(() -> controller.reservePlan(owner, Purpose.REVIEW, 65_537, 10))
                 .isInstanceOf(ContractException.class);
-        controller.reservePlan(owner, Purpose.DEVELOPMENT, 300, 10).rejected();
+        assertThatThrownBy(() -> controller.reservePlan(owner, Purpose.DEVELOPMENT, 131_073, 10))
+                .isInstanceOf(ContractException.class);
+        controller.reservePlan(owner, Purpose.DEVELOPMENT, 131_072, 10).rejected();
     }
 
     @Test

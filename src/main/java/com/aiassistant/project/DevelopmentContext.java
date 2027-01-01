@@ -15,12 +15,13 @@ import java.util.*;
 
 /** Builds one bounded prompt from the allowlisted Git snapshot, never from host paths. */
 final class DevelopmentContext {
-    static final int MAX_BYTES = 63_000; // leave room for the route identity and fixed Responses schema
+    static final int MAX_BYTES = 126_000; // leave room for the route identity and fixed Responses schema
     static final int MAX_ROUNDS = 2;
     private final ObjectMapper json;
     private final String system;
     private final int preferredLimit;
     private final int requiredLimit;
+    private final int maxBytes;
 
     record Reading(Map<String,Integer> offsets, String notes, String edit) {
         static final Reading NONE = new Reading(Map.of(),"",null);
@@ -33,19 +34,24 @@ final class DevelopmentContext {
         }
     }
 
-    record Request(int round, List<String> paths, Reading reading) {
+    record Request(int round, List<String> paths, Reading reading, boolean recovery) {
         static final Request NONE = new Request(0,List.of());
         Request(int round,List<String> paths) { this(round,paths,Reading.NONE); }
+        Request(int round,List<String> paths,Reading reading) { this(round,paths,reading,false); }
         Request { paths=List.copyOf(paths); }
+        Request refocus(String path, boolean auto) {
+            // The edit target has its own slot. Never evict a requested file or reset the round.
+            return new Request(round,paths,reading.focus(path),auto);
+        }
     }
 
     record Slice(int start, int end, int total) {}
     record Pressure(String strategy, Map<String,Integer> fileBytes, int originalBytes, int originalTokens,
                     int excessBytes, int excessTokens, Map<String,Slice> slices) {}
     record Report(int bytes, int tokens, int available, List<String> visible, int round, List<String> requested, String focus,
-                  Pressure pressure, Pressure refused) {
+                  Pressure pressure, Pressure refused, List<String> pinned, int maxBytes) {
         Report refused(Pressure attempted) {
-            return new Report(bytes,tokens,available,visible,round,requested,focus,pressure,attempted);
+            return new Report(bytes,tokens,available,visible,round,requested,focus,pressure,attempted,pinned,maxBytes);
         }
     }
     record Prompt(List<Message> messages, Report report) {}
@@ -61,6 +67,12 @@ final class DevelopmentContext {
     }
 
     DevelopmentContext(ObjectMapper json, String system, int window) {
+        this(json,system,window,MAX_BYTES);
+    }
+
+    DevelopmentContext(ObjectMapper json, String system, int window, int maxBytes) {
+        if (maxBytes<1 || maxBytes>MAX_BYTES) throw new IllegalArgumentException("Invalid development request size");
+        this.maxBytes=maxBytes;
         this.json=json;
         this.system=system;
         this.preferredLimit=window-Math.min(ProjectDeveloper.OUTPUT,window/2);
@@ -184,30 +196,36 @@ final class DevelopmentContext {
             files.put(file,tree.get(file));
         }
         var scores=rank(tree,scope,focus,recent);
+        // Use exact matches against the immutable allowlist. Diagnostics cannot introduce new paths.
+        var pinned=diagnosticPaths(input.path("diagnostics").asText(),tree);
+        pinned.forEach(path -> files.put(path,tree.get(path)));
         String target=request.reading().edit();
-        if (target!=null && !request.paths().contains(target)) throw DevelopmentGit.conflict();
+        if (target!=null) {
+            if (!tree.containsKey(target) || !DevelopmentPatch.writable(target)) throw DevelopmentGit.conflict();
+            files.put(target,tree.get(target));
+            input.put("editFile",target);
+        }
+        if (target==null && !pinned.isEmpty()) target=pinned.getFirst();
         if (target==null && !request.paths().isEmpty()) {
-            // An additional request should not displace the file named in the current repair.
-            String diagnostics=input.path("diagnostics").asText();
             String task=input.path("step").asText();
-            target=paths.stream().filter(p -> (diagnostics.contains(p) || task.contains(p)) && DevelopmentPatch.writable(p)
+            target=paths.stream().filter(p -> task.contains(p) && DevelopmentPatch.writable(p)
                             && !request.reading().offsets().containsKey(p))
-                    .max(Comparator.comparing((String p) -> diagnostics.contains(p)).thenComparingInt(scores::get))
+                    .max(Comparator.comparingInt(scores::get))
                     .orElse(null);
         }
-        boolean inferred=target!=null && !request.paths().contains(target);
+        boolean inferred=target!=null && !files.has(target);
         if (inferred) files.put(target,tree.get(target));
-        if (request.reading().edit()!=null) input.put("editFile",target);
         Pressure pressure;
         try {
-            pressure=fitRequired(input,files,tree,request,scores,target);
+            pressure=fitRequired(input,files,tree,request,scores,target,pinned);
         } catch (Overflow e) {
             if (!inferred) throw e;
             // A hint cannot prevent reading the files explicitly requested by the developer.
             files.removeAll();
             input.remove("readOnly");
             request.paths().forEach(p -> files.put(p,tree.get(p)));
-            pressure=fitRequired(input,files,tree,request,scores,null);
+            target=null;
+            pressure=fitRequired(input,files,tree,request,scores,null,pinned);
         }
         var partial=pressure.slices();
         var order=paths.stream().filter(p -> !files.has(p) && !partial.containsKey(p))
@@ -224,15 +242,26 @@ final class DevelopmentContext {
         var messages=messages(input);
         var visible=files.properties().stream().map(Map.Entry::getKey).toList();
         return new Prompt(messages,new Report(bytes(messages),tokens(messages),tree.size(),visible,request.round(),
-                request.paths(),target,pressure,null));
+                request.paths(),target,pressure,null,pinned,maxBytes));
+    }
+
+    static List<String> diagnosticPaths(String diagnostics,Map<String,String> tree) {
+        var found=new LinkedHashSet<String>();
+        var names=java.util.regex.Pattern.compile("[A-Za-z0-9_./-]+").matcher(diagnostics);
+        while (names.find()) {
+            String path=names.group();
+            if (path.endsWith(".")) path=path.substring(0,path.length()-1);
+            if (tree.containsKey(path) && DevelopmentPatch.writable(path)) found.add(path);
+        }
+        return List.copyOf(found);
     }
 
     private Pressure fitRequired(ObjectNode input,ObjectNode files,Map<String,String> tree,Request request,
-                                 Map<String,Integer> scores,String target) {
-        var sizes=sizes(request.paths(),tree);
+                                 Map<String,Integer> scores,String target,List<String> pinned) {
+        var sizes=sizes(files.properties().stream().map(Map.Entry::getKey).toList(),tree);
         var original=messages(input);
         int size=bytes(original), estimate=tokens(original);
-        int overBytes=Math.max(0,size-MAX_BYTES), overTokens=Math.max(0,estimate-requiredLimit);
+        int overBytes=Math.max(0,size-maxBytes), overTokens=Math.max(0,estimate-requiredLimit);
         if (overBytes==0 && overTokens==0) return new Pressure("FULL",sizes,size,estimate,0,0,Map.of());
 
         // approvedStep and step already contain the complete current assignment. Never trim
@@ -250,6 +279,7 @@ final class DevelopmentContext {
         // then promote related files and divide the remaining space among the partial reads.
         var lengths=new LinkedHashMap<String,Integer>();
         for (String path:request.paths()) {
+            if (pinned.contains(path)) continue;
             String text=tree.get(path);
             int total=text.codePointCount(0,text.length());
             int start=request.reading().offsets().getOrDefault(path,0);
@@ -257,7 +287,7 @@ final class DevelopmentContext {
             lengths.put(path,total);
         }
         var whole=new HashSet<String>();
-        var priority=request.paths().stream().filter(p -> !request.reading().offsets().containsKey(p))
+        var priority=lengths.keySet().stream().filter(p -> !request.reading().offsets().containsKey(p))
                 .sorted(Comparator.comparing((String p) -> !p.equals(target))
                         .thenComparing(p -> target==null || !parent(p).equals(parent(target)))
                         .thenComparing(Comparator.comparingInt((String p) -> scores.get(p)).reversed())).toList();
@@ -286,10 +316,10 @@ final class DevelopmentContext {
 
     private Map<String,Slice> slice(ObjectNode input,ObjectNode files,Map<String,String> tree,Request request,
                                     Map<String,Integer> lengths,Set<String> whole,int allowance) {
-        files.remove(request.paths());
+        files.remove(lengths.keySet());
         var ranges=new LinkedHashMap<String,Slice>();
         var fragments=input.putObject("readOnly");
-        for (String path:request.paths()) {
+        for (String path:lengths.keySet()) {
             String text=tree.get(path);
             int start=request.reading().offsets().getOrDefault(path,0);
             int total=lengths.get(path);
@@ -310,7 +340,8 @@ final class DevelopmentContext {
         var score=new HashMap<String,Integer>();
         boolean coverage=focus.contains("покрыти") || focus.contains("coverage") || focus.contains("coverlet");
         boolean admission=focus.contains("допуск") || focus.contains("admission");
-        boolean measured=focus.contains("coverage:");
+        boolean collectionFailure=focus.contains("coverage:") && !focus.contains("uncovered:");
+        boolean missingLines=focus.contains("uncovered:");
         boolean ci=focus.contains("github actions") || focus.matches("(?s).*\\bci\\b.*");
         for (var path:tree.keySet()) {
             String name=path.toLowerCase(Locale.ROOT);
@@ -318,7 +349,14 @@ final class DevelopmentContext {
             int value=switch (scope.priority(path)) {case -2 -> 95; case -1 -> 35; default -> 0;};
             if (focus.contains(name)) value+=300;
             else if (focus.contains(base)) value+=180;
-            if (measured) {
+            if (missingLines) {
+                if (name.startsWith("game/") && focus.contains(name)) value+=1200;
+                if (name.startsWith("tests/") && !name.endsWith(".md")) {
+                    if (name.startsWith("tests/client/") && focus.contains("game/client/")
+                            || name.startsWith("tests/rules/") && focus.contains("game/rules/")) value+=850;
+                    else if (name.endsWith(".cs") || name.endsWith(".gd")) value+=400;
+                }
+            } else if (collectionFailure) {
                 if (name.equals("scripts/collect-coverage.py")) value+=800;
                 if (name.equals("game/client/main.cs") || name.equals("game/client/client.csproj")
                         || name.startsWith("tests/client/") && name.contains("coverage")) value+=630;
@@ -384,6 +422,6 @@ final class DevelopmentContext {
 
     private boolean fits(ObjectNode input,int limit) {
         var msgs=messages(input);
-        return bytes(msgs)<=MAX_BYTES && tokens(msgs)<=limit;
+        return bytes(msgs)<=maxBytes && tokens(msgs)<=limit;
     }
 }

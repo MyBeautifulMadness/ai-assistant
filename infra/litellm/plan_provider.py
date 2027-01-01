@@ -45,6 +45,12 @@ PATCH_FORMAT_V2 = {
 }
 
 
+def payload_limit(body):
+    # Only the server-defined Sol development schema gets the larger envelope.
+    return 131_072 if (body.get("model") == SOL and
+                       body.get("text", {}).get("format") in (PATCH_FORMAT, PATCH_FORMAT_V2)) else 65_536
+
+
 def request_body(messages, tools, model=ASTRA, *, optimize=None, patch=False):
     if model not in (ASTRA, SOL):
         fail(None, 400)
@@ -92,7 +98,7 @@ def request_body(messages, tools, model=ASTRA, *, optimize=None, patch=False):
     # Keep the short-context budget envelope independent of prompt estimates.
     # Bound the final text-only Responses payload, including tools and their schemas.
     if len(items) > 512 or len(tools or []) > 128 or len(json.dumps(
-            body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) > 65536:
+            body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) > payload_limit(body):
         fail(None, 413, model)
     return body
 
@@ -286,7 +292,7 @@ async def websocket_completion(connection, body, scope, limit):
     request = dict(body, type="response.create", prompt_cache_key=scope)
     del request["stream"]
     payload = json.dumps(request, ensure_ascii=False, separators=(",", ":"))
-    if len(payload.encode("utf-8")) > 65536:
+    if len(payload.encode("utf-8")) > payload_limit(body):
         fail(None, 413, model)
     await ws.send(payload)
     async for message in ws:

@@ -85,7 +85,7 @@ class ProjectStoreTest {
         when(recovery.status()).thenReturn(mock(HostRecovery.Report.class));
         window = new ProjectWindow(identity, hours, recovery, REPO, Duration.ofMinutes(15), true, git!=null, false, enabled, Duration.ofMinutes(5));
         var developer=git==null ? mock(ProjectDeveloper.class) : new ProjectDeveloper(db,admission,window,git,
-                mock(com.aiassistant.sandbox.DevelopmentSandbox.class),github,json,mock(LlmClient.class),"sol",32768);
+                mock(com.aiassistant.sandbox.DevelopmentSandbox.class),github,json,mock(LlmClient.class),"sol",32768,126000);
         var controls = new ProjectControls(db, tx, window, json, tasks,developer);
         ideas = new ProjectIdeas(db, tx, window, project, controls, json, writer);
         scheduler = new ProjectScheduler(db, tx, window, identity, tasks, admission, developer, ideas, "Asia/Tomsk", true, "", "");
@@ -324,9 +324,7 @@ class ProjectStoreTest {
         return preview.lines().toList().getLast();
     }
 
-    @Test
-    void refocusPreviewsTheStoppedCommitAndResumesOnlyOnceOnTheSameRound() throws Exception {
-        var git=mock(DevelopmentGit.class);
+    private UUID stoppedDevelopment(DevelopmentGit git) {
         configure(false,git);
         when(github.read(REPO)).thenReturn(snapshot(issue(1,"Сборка")));
         project.sync(owner);
@@ -352,7 +350,10 @@ class ProjectStoreTest {
                 INSERT INTO project_task_links(task_id,project_id,number,revision,decision_version,stage,review_of)
                 SELECT ?,project_id,number,revision,decision_version,'PLAN_REVIEW',? FROM project_issue_versions WHERE number=1
                 """,review,plan);
-        db.update("INSERT INTO project_plan_reviews(task_id,reviewer_model,passed,report) VALUES(?,'sol',true,'{}')",review);
+        db.update("""
+                INSERT INTO project_plan_reviews(task_id,reviewer_model,passed,report)
+                VALUES(?,'sol',true,'{"globalFix":"","checks":[{"n":1,"reason":"Принято","fix":""}]}')
+                """,review);
         for (var id:List.of(source,stopped)) {
             UUID previous=id.equals(source) ? null : source;
             db.update("""
@@ -364,7 +365,7 @@ class ProjectStoreTest {
             db.update("""
                     INSERT INTO project_development_steps(task_id,commit_sha,outcome,summary,files,checks,context_info)
                     VALUES(?,repeat('a',40),'BLOCKED','stop','[]','check',
-                           '{"round":2,"bytes":62000,"visible":[],"requested":["scripts/a.py"],"pressure":{"slices":{
+                           '{"round":2,"bytes":62000,"visible":["tests/b.md"],"requested":["scripts/a.py"],"pressure":{"slices":{
                              "scripts/a.py":{"start":0,"end":10,"total":30}}}}')
                     """,id);
             if (previous==null) db.update("""
@@ -378,8 +379,15 @@ class ProjectStoreTest {
                     finished_at,state,maximum_usd,cost_usd,routing_reason)
                 VALUES(gen_random_uuid(),current_date,?,'BACKGROUND','sol','CHAT',now(),now(),'SETTLED',1.96,0.01,'DEVELOPMENT')
                 """,stopped);
+        return stopped;
+    }
+
+    @Test
+    void refocusPreviewsTheStoppedCommitAndResumesOnlyOnceOnTheSameRound() throws Exception {
+        var git=mock(DevelopmentGit.class);
+        var stopped=stoppedDevelopment(git);
         when(git.load(any(),eq(REPO)))
-                .thenReturn(Map.of("scripts/a.py","x".repeat(64000),"tests/b.md","data"))
+                .thenReturn(Map.of("scripts/a.py","x ".repeat(31000),"tests/b.md","data"))
                 .thenReturn(Map.of("scripts/a.py","x".repeat(30000),"tests/b.md","y".repeat(34000)));
         assertThat(commands.cli(owner,"/changes 1")).contains("Только чтение","/refocus 1");
         assertThat(commands.cli(owner,"/refocus 1 ../secret")).contains("точный путь");
@@ -398,6 +406,90 @@ class ProjectStoreTest {
         assertThat(db.queryForObject("SELECT reading->>'edit' FROM project_context_requests WHERE origin='OWNER'",String.class))
                 .isEqualTo("scripts/a.py");
         assertThat(db.queryForObject("SELECT count(*) FROM llm_budget_calls",Integer.class)).isOne();
+        verifyNoInteractions(tasks);
+    }
+
+    @Test
+    void ownerCanRestoreBeforeFirstSupplementWithoutAdvancingRound() throws Exception {
+        var git=mock(DevelopmentGit.class);
+        var stopped=stoppedDevelopment(git);
+        when(admission.check(ChatRequest.Purpose.DEVELOPMENT)).thenReturn(new ProjectAdmission.Decision(true,"ok"));
+        db.update("UPDATE project_task_links SET dev_context_source=NULL WHERE task_id=?",stopped);
+        db.update("UPDATE project_development_steps SET context_info='{\"round\":0,\"bytes\":48000,\"visible\":[]}' WHERE task_id=?",stopped);
+        when(git.load(any(),eq(REPO))).thenReturn(Map.of("game/Client/Main.cs","client"));
+        commands.cli(owner,confirm("/refocus 1 game/Client/Main.cs"));
+        assertThat(commands.cli(owner,"/progress 1")).contains("по выбору владельца");
+        var next=scheduler.next();
+        assertThat(next.contextSource()).isEqualTo(stopped);
+        assertThat(next.contextRound()).isZero();
+        assertThat(db.queryForObject("""
+                SELECT origin='OWNER' AND paths='[]' AND round_no=0 FROM project_context_requests WHERE task_id=?
+                """,Boolean.class,stopped)).isTrue();
+    }
+
+    @Test
+    void ownerCanRestoreAnOmittedNinthFileOnTheSameCommitWithoutUsingAnotherRound() throws Exception {
+        var git=mock(DevelopmentGit.class);
+        var stopped=stoppedDevelopment(git);
+        String path="game/Client/Main.cs";
+        var files=new java.util.TreeMap<String,String>();
+        for (int i=0;i<8;i++) files.put("scripts/file"+i+".py","x".repeat(9000));
+        db.update("UPDATE project_context_requests SET paths=?::jsonb",json.writeValueAsString(files.keySet()));
+        files.put(path,"client");
+        when(git.load(any(),eq(REPO))).thenReturn(files);
+        assertThat(commands.cli(owner,"/refocus 1 game/Unknown.cs")).contains("снимок");
+        assertThat(commands.cli(owner,"/refocus 1 .env")).contains("точный путь");
+        String command=confirm("/refocus 1 "+path);
+        assertThat(scheduler.next()).isNull();
+        assertThat(commands.cli(owner,command)).contains("Планировщик продолжит");
+        assertThat(commands.cli(owner,"/changes 1")).contains("владелец",path);
+        var next=scheduler.next();
+        assertThat(next.contextSource()).isEqualTo(stopped);
+        assertThat(next.contextRound()).isEqualTo(2);
+        assertThat(db.queryForObject("""
+                SELECT jsonb_array_length(paths)=8 AND reading->>'edit'=? AND origin='OWNER'
+                FROM project_context_requests WHERE task_id=?
+                """,Boolean.class,path,stopped)).isTrue();
+        verifyNoInteractions(tasks);
+    }
+
+    @Test
+    void automaticRecoveryRequiresPreviousFullReadAndIsDurableAcrossRestarts() throws Exception {
+        var git=mock(DevelopmentGit.class);
+        var task=stoppedDevelopment(git);
+        var chat=db.queryForObject("SELECT conversation_id FROM tasks WHERE id=?",UUID.class,task);
+        var workspace=db.queryForObject("SELECT workspace_id FROM tasks WHERE id=?",UUID.class,task);
+        db.update("DELETE FROM project_development_steps WHERE task_id=?",task);
+        db.update("UPDATE tasks SET status='RUNNING',finished_at=NULL,answer=NULL,iterations=NULL WHERE id=?",task);
+        db.update("UPDATE project_development_steps SET context_info=jsonb_set(context_info,'{visible}','[\"game/A.cs\"]')");
+        var sandbox=mock(com.aiassistant.sandbox.DevelopmentSandbox.class);
+        var llm=mock(LlmClient.class);
+        var developer=new ProjectDeveloper(db,admission,window,git,sandbox,github,json,llm,"sol",32768,63000);
+        var context=new ExecutionContext(owner,chat,task,"a".repeat(32),workspace,"/workspace",Instant.now().plusSeconds(300)).asBackground();
+        when(admission.check(ChatRequest.Purpose.DEVELOPMENT)).thenReturn(new ProjectAdmission.Decision(true,"ok"));
+        when(github.resource(eq(REPO),eq(""),any())).thenReturn(json.createObjectNode().put("id",7000000000L).put("full_name",REPO));
+        when(github.resource(eq(REPO),eq("/commits/HEAD"),any())).thenReturn(json.createObjectNode().put("sha","a".repeat(40)));
+        when(git.load(any(),eq(REPO))).thenReturn(Map.of("scripts/a.py","a".repeat(27000),"tests/b.md","b".repeat(24500),
+                "game/A.cs","x".repeat(14000),"game/B.cs","z".repeat(14000)));
+        var route=com.aiassistant.budget.PlanRouting.planningRoute(ChatRequest.Purpose.DEVELOPMENT,true);
+        var reasons=new java.util.ArrayDeque<>(List.of("Нужно решение владельца по game/A.cs","MISSING_FILE game/B.cs","MISSING_FILE game/A.cs"));
+        when(llm.chat(any(),any())).thenAnswer(call -> new ChatResponse(new Message(Role.ASSISTANT,
+                "{\"summary\":\"\",\"files\":[],\"requestedFiles\":[],\"blocked\":\""+reasons.remove()+"\"}",List.of(),null),FinishReason.STOP,null,route));
+        assertThat(developer.run(context).request()).isNull();
+        assertThat(developer.run(context).request()).isNull();
+        var result=developer.run(context);
+        assertThat(result.report().visible()).doesNotContain("game/A.cs");
+        assertThat(result.request().recovery()).isTrue();
+        assertThat(result.request().reading().edit()).isEqualTo("game/A.cs");
+        assertThat(result.request().round()).isEqualTo(2);
+        assertThat(developer.save(task,result,route)).isTrue();
+        db.update("UPDATE tasks SET status='SUCCEEDED',finished_at=now(),answer='ok',iterations=1 WHERE id=?",task);
+        var restarted=new ProjectDeveloper(db,admission,window,git,sandbox,github,json,llm,"sol",32768,63000);
+        assertThat(restarted.canRecover(result.target(),1,0,0,"game/A.cs")).isFalse();
+        assertThat(commands.cli(owner,"/changes 1")).contains("автовосстановление 1/1","game/A.cs");
+        assertThat(commands.cli(owner,"/progress 1")).contains("автовосстановления");
+        assertThat(scheduler.next().contextSource()).isEqualTo(task);
+        verify(git,never()).advance(any(),any());
         verifyNoInteractions(tasks);
     }
 

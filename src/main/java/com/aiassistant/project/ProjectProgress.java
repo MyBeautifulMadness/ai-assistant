@@ -35,7 +35,7 @@ class ProjectProgress {
                 SELECT q.*, cardinality(q.blockers) AS pending, array_to_string(q.blockers[1:6], ', №') AS unmet,
                     CASE WHEN ? AND t.status='SUCCEEDED' THEN t.answer END AS analysis,
                     a.markdown IS NOT NULL AS ready, pos.plan_step,pos.part_index,pos.part_count,pos.repair_number,
-                    latest.dev_correction, latest.dev_fix, req.round_no AS context_round,
+                    latest.dev_correction, latest.dev_fix, req.round_no AS context_round,req.origin AS context_origin,
                     EXISTS(SELECT 1 FROM project_pending_coverage pc WHERE pc.task_id=q.task_id) AS pending_coverage,
                     CASE WHEN q.error_code IN ('PATCH_REJECTED','PATCH_UNSAFE')
                         THEN current_task.error->>'message' END AS patch_problem,
@@ -126,14 +126,18 @@ class ProjectProgress {
                 SELECT l.code_round,l.dev_turn,l.dev_review,l.number,l.revision,l.decision_version,l.dev_fix,s.summary,s.checks,
                        CASE WHEN req.task_id IS NOT NULL THEN 'CONTEXT'
                             WHEN s.intermediate_passed IS FALSE AND s.outcome='STEP' THEN 'REPAIR' ELSE s.outcome END AS outcome,
-                       req.round_no,req.paths::text AS requested_files,req.origin,
+                       req.round_no,req.paths::text AS requested_files,req.origin,req.reading->>'edit' AS next_edit,
                        s.context_info->>'bytes' AS prompt_bytes,s.context_info->>'tokens' AS prompt_tokens,
+                       s.context_info->>'maxBytes' AS max_bytes,
+                       (SELECT string_agg(path,', ' ORDER BY path)
+                        FROM jsonb_array_elements_text(s.context_info->'pinned') AS names(path)) AS pinned,
                        jsonb_array_length(s.context_info->'visible') AS visible,s.context_info->>'available' AS available,
                        s.context_info->>'round' AS context_round,
                        s.context_info->>'focus' AS focus_file,
                        (SELECT string_agg(path,', ' ORDER BY path)
                         FROM jsonb_array_elements_text(s.context_info->'visible') AS names(path)
                         WHERE jsonb_exists(s.context_info->'requested',path)
+                           OR jsonb_exists(s.context_info->'pinned',path)
                            OR path=s.context_info->>'focus') AS complete_files,
                        diagnosis.info->>'strategy' AS strategy,diagnosis.info->>'excessBytes' AS excess_bytes,
                        diagnosis.info->>'excessTokens' AS excess_tokens,
@@ -172,8 +176,11 @@ class ProjectProgress {
             if (rs.getInt("dev_correction")>0) out.append(" · исправление ответа ").append(rs.getInt("dev_correction")).append("/2");
             if (rs.getString("prompt_bytes")!=null) {
                 out.append("\nКонтекст · файлов ").append(rs.getInt("visible")).append("/").append(rs.getInt("available"))
-                        .append(" · ≈").append(rs.getInt("prompt_tokens")).append(" токенов · ").append(rs.getInt("prompt_bytes")).append(" байт");
+                        .append(" · ≈").append(rs.getInt("prompt_tokens")).append(" токенов · ").append(rs.getInt("prompt_bytes"));
+                if (rs.getInt("max_bytes")>0) out.append("/").append(rs.getInt("max_bytes"));
+                out.append(" байт");
                 if (rs.getInt("context_round")>0) out.append(" · дополнение ").append(rs.getInt("context_round")).append("/2");
+                if (i==0 && rs.getString("pinned")!=null) out.append("\nЗакреплены по диагностике · ").append(clean(rs.getString("pinned"),500));
                 if (i==0 && rs.getString("focus_file")!=null) out.append("\nПриоритет · ").append(clean(rs.getString("focus_file"),166));
                 if (i==0 && rs.getString("complete_files")!=null)
                     out.append("\nЦеликом для правки · ").append(clean(rs.getString("complete_files"),650));
@@ -189,13 +196,20 @@ class ProjectProgress {
                             });
                 }
                 if (rs.getString("slices")!=null) out.append("\nТолько чтение · ").append(clean(rs.getString("slices"),500));
-                if (i==0 && rs.getString("slices")!=null && rs.getInt("round_no")==0 && rs.getInt("context_round")>0
+                if (i==0 && rs.getString("origin")==null
                         && "BLOCKED".equals(rs.getString("outcome")) && "[]".equals(rs.getString("files")))
-                    out.append("\nВернуть файл целиком · /refocus ").append(number).append(" путь");
+                    out.append("\nВернуть фрагмент или пропущенный файл целиком · /refocus ").append(number).append(" путь");
             }
-            if (rs.getInt("round_no")>0) return out.append("\nЗапрос файлов ").append(rs.getInt("round_no")).append("/2")
-                    .append(" · ").append("OWNER".equals(rs.getString("origin")) ? "владелец" : "модель")
-                    .append(" · ").append(clean(rs.getString("requested_files"),500)).append("\n").toString();
+            if (rs.getString("origin")!=null) {
+                if (rs.getString("next_edit")!=null)
+                    out.append("\nЦель следующего запроса · ").append(clean(rs.getString("next_edit"),166));
+                return out.append("\nЗапрос файлов ").append(rs.getInt("round_no")).append("/2")
+                        .append(" · ").append(switch(rs.getString("origin")) {
+                            case "OWNER" -> "владелец";
+                            case "RECOVERY" -> "автовосстановление 1/1";
+                            default -> "модель";
+                        }).append(" · ").append(clean(rs.getString("requested_files"),500)).append("\n").toString();
+            }
             out.append("\n").append(clean(rs.getString("summary"),320))
                     .append("\n").append(clean(rs.getString("files"),500)).append("\n")
                     .append(clean(rs.getString("checks"), i == 0 ? 1400 : 240)).append("\n");
@@ -310,9 +324,13 @@ class ProjectProgress {
                     ? "локальная разработка выключена"
                     : ("REPAIR".equals(rs.getString("dev_outcome")) ? "ожидает исправления" : "ожидает разработки")
                     + " · " + DevelopmentPlan.label(rs));
-            case "DEVELOPMENT_BLOCKED" -> rs.getInt("context_round")>0
-                    ? "ожидает дополнения контекста " + rs.getInt("context_round") + "/2 · " + DevelopmentPlan.label(rs)
-                    : "разработка остановлена · нужен разбор владельца";
+            case "DEVELOPMENT_BLOCKED" -> rs.getString("context_origin")==null
+                    ? "разработка остановлена · нужен разбор владельца"
+                    : switch (rs.getString("context_origin")) {
+                        case "RECOVERY" -> "ожидает автовосстановления 1/1";
+                        case "OWNER" -> "ожидает продолжения по выбору владельца";
+                        default -> "ожидает дополнения контекста " + rs.getInt("context_round") + "/2";
+                    } + " · " + DevelopmentPlan.label(rs);
             case "REVIEW" -> rs.getBoolean("pending_coverage") ? "ожидает повторной проверки покрытия"
                     : !scheduler.codeReviewEnabled() ? "локальные проверки пройдены · ожидает ревью кода · авторевью выключено"
                     : "ожидает ревью кода Astra · проход " + (rs.getInt("code_round")+1) + " · часть " + rs.getInt("code_part");

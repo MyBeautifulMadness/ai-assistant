@@ -48,6 +48,7 @@ assistant:
     development-retry-task: ${PROJECT_DEVELOPMENT_RETRY_TASK:}
     development-retry-unknown-task: ${PROJECT_DEVELOPMENT_RETRY_UNKNOWN_TASK:}
     development-image: ${PROJECT_DEVELOPMENT_IMAGE:assistant-game-checks:local}
+    development-request-bytes: ${PROJECT_DEVELOPMENT_REQUEST_BYTES:126000}
     questions-from: ${PROJECT_QUESTIONS_FROM:18:00}
     questions-until: ${PROJECT_QUESTIONS_UNTIL:22:00}
     notify-questions: ${PROJECT_NOTIFY_QUESTIONS:true}
