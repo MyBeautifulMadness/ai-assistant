@@ -631,6 +631,53 @@ class BudgetControllerTest {
     }
 
     @Test
+    void smoothsOnlyFreshComparablePairsOfOneModelAcrossRestarts() {
+        var now = START.plusSeconds(5 * 3600);
+        var day = at(now,"35").status().day();
+        var reset = now.plusSeconds(66 * 3600);
+        var shortReset = now.plusSeconds(4 * 3600);
+        db.update("INSERT INTO llm_budget_days(budget_day,limit_usd) VALUES(?,35)",day);
+        String call = """
+                INSERT INTO llm_budget_calls(id,budget_day,task_id,workload,model,operation,started_at,
+                    finished_at,state,maximum_usd,cost_usd)
+                VALUES(gen_random_uuid(),?,gen_random_uuid(),?,?,'CHAT',?,?,'SETTLED',1.96,0.026)
+                """;
+        int used = 0;
+        for (int i = 0; i < 11; i++) {
+            Instant start = now.minusSeconds((10-i)*180+20);
+            db.update(call,day,"BACKGROUND",i==0 ? ASTRA : SOL,Timestamp.from(start),Timestamp.from(start.plusSeconds(5)));
+            if (i==4) db.update(call,day,"OWNER",ASTRA,Timestamp.from(start.plusSeconds(7)),Timestamp.from(start.plusSeconds(9)));
+            // Exclude the other model, stale reading, different plan, reset and overlapping owner.
+            for (boolean after : new boolean[]{false,true}) {
+                if (after && (i==7 || i==10)) used++;
+                var time = after ? start.plusSeconds(20) : start.minusSeconds(i==1 ? 31 : 1);
+                var week = i==3 && !after ? reset.minusSeconds(300) : reset;
+                db.update("""
+                        INSERT INTO codex_limit_samples(observed_at,plan,five_hour_used,five_hour_reset,weekly_used,weekly_reset)
+                        VALUES(?,?,0,?,?,?)
+                        """,Timestamp.from(time),i==2 ? "another" : "plus",Timestamp.from(shortReset),used,Timestamp.from(week));
+            }
+        }
+        var sample = new SubscriptionLimits.Sample(now,"plus",new SubscriptionLimits.Window(0,shortReset),
+                new SubscriptionLimits.Window(used,reset),false);
+        var limits = new SubscriptionLimits(SubscriptionLimits.State.CURRENT,"Asia/Tomsk",sample,null);
+        var pace = new SubscriptionPacer(db,15,Duration.ofMinutes(1)).assess(limits,now);
+        assertThat(pace.weeklyTrend()).isEqualTo(new SubscriptionPace.Trend(6,2));
+        assertThat(pace.fiveHourTrend()).isEqualTo(new SubscriptionPace.Trend(7,0));
+        assertThat(pace.intervalSeconds()).isEqualTo(Math.ceilDiv((66L*3600+20)*2,6*84));
+        var restarted = new SubscriptionPacer(db,15,Duration.ofMinutes(1));
+        assertThat(restarted.assess(limits,now.plusSeconds(10))).isEqualTo(pace);
+        // A late observation (e.g. after wake) cannot shorten the last measured drop.
+        db.update("UPDATE codex_limit_samples SET observed_at=? WHERE observed_at=?",
+                Timestamp.from(now.plusSeconds(180)),Timestamp.from(now));
+        var late = new SubscriptionLimits.Sample(now.plusSeconds(180),"plus",sample.fiveHour(),sample.weekly(),false);
+        var fallback = restarted.assess(new SubscriptionLimits(SubscriptionLimits.State.CURRENT,"Asia/Tomsk",late,null),
+                late.observedAt());
+        assertThat(fallback.weeklyTrend()).isNull();
+        assertThat(fallback.intervalSeconds()).isEqualTo(Math.ceilDiv(66L*3600+20,84));
+    }
+
+    @Test
     void sharedHistoryRequiresNewObservationAndCarriesMeasuredPressureAcrossMidnight() {
         Instant now = START.plusSeconds(86380);
         var reset = now.plusSeconds(66 * 3600);

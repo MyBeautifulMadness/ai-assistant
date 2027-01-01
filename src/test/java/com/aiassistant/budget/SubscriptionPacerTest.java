@@ -70,6 +70,71 @@ class SubscriptionPacerTest {
     }
 
     @Test
+    void spreadsRoundedTicksOverBothChargedAndUnchangedReadings() {
+        var trend = new SubscriptionPace.Trend(8, 2);
+        var before = new Window(0, WEEK);
+        for (int tick : new int[]{0, 1}) {
+            var change = new Change(before, new Window(tick, WEEK), trend);
+            var history = new History(false, NOW.plusSeconds(5), NOW, null, change);
+            var at = NOW.plusSeconds(20);
+            var sample = new Sample(at, "plus", new Window(0, SHORT), change.after(), false);
+            var pace = pacer.decide(sample, at, history);
+            assertThat(pace.state()).isEqualTo(WAIT);
+            assertThat(pace.weeklyTrend()).isEqualTo(trend);
+            assertThat(pace.intervalSeconds()).isEqualTo(Math.ceilDiv(66L * 3600 * 2, 8 * 85));
+            assertThat(pace.describe()).contains("2 п.п.", "вызовов 8");
+            assertThat(pacer.decide(sample, at.plusSeconds(10), history).retryAt()).isEqualTo(pace.retryAt());
+        }
+    }
+
+    @Test
+    void retainsFullPressureOnSharpChangesLowBalanceAndInsufficientHistory() {
+        for (var move : new Change[]{
+                new Change(new Window(0, WEEK),new Window(2, WEEK),new SubscriptionPace.Trend(12,1)),
+                new Change(new Window(79, WEEK),new Window(80, WEEK),new SubscriptionPace.Trend(12,1)),
+                new Change(new Window(0, WEEK),new Window(1, WEEK),new SubscriptionPace.Trend(5,1))}) {
+            var history = new History(false, NOW.plusSeconds(5), NOW, null, move);
+            var at = NOW.plusSeconds(30);
+            var sample = new Sample(at, "plus", new Window(0, SHORT), move.after(), false);
+            var pace = pacer.decide(sample, at, history);
+            assertThat(pace.weeklyTrend()).isNull();
+            assertThat(pace.intervalSeconds()).isEqualTo(Math.ceilDiv(66L * 3600 * move.drop(),
+                    move.before().getRemainingPercent() - 15));
+        }
+    }
+
+    @Test
+    void lowerBalanceCannotShortenAnExistingPauseOnAnUnchangedMeter() {
+        var flat = new Window(79, WEEK);
+        var move = new Change(flat, flat, new SubscriptionPace.Trend(12, 1));
+        var history = new History(false, NOW.plusSeconds(5), NOW, null, move);
+        var at = NOW.plusSeconds(30);
+        var normal = new Sample(at, "plus", new Window(0, SHORT), flat, false);
+        var scarce = new Sample(at, "plus", normal.fiveHour(), new Window(80, WEEK), false);
+        assertThat(pacer.decide(scarce, at, history).intervalSeconds())
+                .isGreaterThanOrEqualTo(pacer.decide(normal, at, history).intervalSeconds());
+    }
+
+    @Test
+    void fiveHourBurstCanStillOutweighSmoothedWeekAndResetCancelsOldTrend() {
+        var fast = new Change(new Window(16, SHORT), new Window(21, SHORT));
+        var slow = new Change(new Window(2, WEEK), new Window(3, WEEK), new SubscriptionPace.Trend(16, 2));
+        var history = new History(false, NOW.plusSeconds(10), NOW, fast, slow);
+        var at = NOW.plusSeconds(30);
+        var sample = new Sample(at, "plus", fast.after(), slow.after(), false);
+        var pace = pacer.decide(sample, at, history);
+        assertThat(pace.limitingWindow()).isEqualTo("5 часов");
+        assertThat(pace.fiveHourTrend()).isNull();
+        assertThat(pace.weeklyTrend()).isEqualTo(slow.trend());
+        assertThat(pace.describe()).contains("Сглаживание · неделя").doesNotContain("Сглаживание · 5 ч");
+        assertThat(pace.intervalSeconds()).isEqualTo(Math.ceilDiv(18000 * 5, 69));
+        var reset = new Sample(at, "plus", new Window(0, SHORT.plusSeconds(300)),
+                new Window(0, WEEK.plusSeconds(240)), false);
+        assertThat(pacer.decide(reset, at, history).weeklyTrend()).isNull();
+        assertThat(pacer.decide(reset, at, history).intervalSeconds()).isLessThan(90);
+    }
+
+    @Test
     void missingStaleOrPartialDataNeverAuthorizesWork() {
         for (var state : SubscriptionLimits.State.values()) {
             if (state == SubscriptionLimits.State.CURRENT) continue;

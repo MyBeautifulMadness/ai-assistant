@@ -6,7 +6,17 @@ import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 
 public record SubscriptionPace(State state, int reservePercent, Integer fiveHourFree, Integer weeklyFree,
-        Instant observedAt, long intervalSeconds, String limitingWindow, Instant retryAt) {
+        Instant observedAt, long intervalSeconds, String limitingWindow, Instant retryAt,
+        Trend fiveHourTrend, Trend weeklyTrend) {
+
+    /** Observed changes in the shared meter, never an attribution of usage to this client. */
+    public record Trend(int samples, int points) {}
+
+    public SubscriptionPace(State state, int reservePercent, Integer fiveHourFree, Integer weeklyFree,
+                            Instant observedAt, long intervalSeconds, String limitingWindow, Instant retryAt) {
+        this(state, reservePercent, fiveHourFree, weeklyFree, observedAt, intervalSeconds, limitingWindow, retryAt,
+                null, null);
+    }
 
     public enum State { READY, DISABLED, NO_DATA, RESERVE, IN_FLIGHT, NEED_SAMPLE, WAIT }
 
@@ -24,7 +34,13 @@ public record SubscriptionPace(State state, int reservePercent, Integer fiveHour
         String interval = (step.toHours() > 0 ? step.toHours() + " ч " : "")
                 + (step.toMinutesPart() > 0 ? step.toMinutesPart() + " мин " : "")
                 + (step.toSecondsPart() > 0 ? step.toSecondsPart() + " с" : "");
-        return title + available + "\nИнтервал по подписке " + interval.strip() + " · " + limitingWindow;
+        return title + available + "\nИнтервал по подписке " + interval.strip() + " · " + limitingWindow
+                + describeTrend("5 ч", fiveHourTrend) + describeTrend("неделя", weeklyTrend);
+    }
+
+    private static String describeTrend(String window, Trend trend) {
+        return trend == null ? "" : "\nСглаживание · " + window + " · " + trend.points()
+                + " п.п. общей квоты · вызовов " + trend.samples();
     }
 
     String explanation(ZoneId zone) {
